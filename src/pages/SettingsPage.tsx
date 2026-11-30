@@ -13,7 +13,16 @@ import {
 import { useTraffic } from '../context/TrafficContext';
 
 export const SettingsPage: React.FC = () => {
-  const { config, updateConfig, backendStatus, checkBackendConnection, resetSimulation } = useTraffic();
+  const {
+    config,
+    updateConfig,
+    backendStatus,
+    checkBackendConnection,
+    resetSimulation,
+    useBackendOptimizer,
+    setUseBackendOptimizer,
+    activeOptimizerSource,
+  } = useTraffic();
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -155,6 +164,45 @@ export const SettingsPage: React.FC = () => {
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Re-Probe Backend</span>
           </button>
+        </div>
+
+        {/* Backend Optimizer Source & Toggle Control */}
+        <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold text-white flex items-center gap-2">
+                <span>Backend Optimization Dispatch</span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                    !useBackendOptimizer
+                      ? 'bg-slate-800 text-slate-300 border-slate-700'
+                      : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {!useBackendOptimizer
+                    ? 'Local Optimizer Active'
+                    : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                    ? 'Backend Optimizer Active'
+                    : 'Backend Unavailable (Fallback Active)'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Delegate traffic signal optimization decisions to FastAPI (<code>POST /api/optimize</code>) with non-blocking async telemetry and automatic local fallback.
+              </p>
+            </div>
+
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={useBackendOptimizer}
+                onChange={(e) => setUseBackendOptimizer(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+            </label>
+          </div>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">

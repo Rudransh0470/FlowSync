@@ -14,6 +14,7 @@ import { runAdaptiveOptimization } from './adaptiveOptimizer';
 import { DeterministicTrafficArrivals } from './arrivalGenerator';
 import { FixedTimeController } from './fixedTimeController';
 import { computeNextSafetyState, getDirectionLights, verifySignalSafety } from './safetyStateMachine';
+import { backendClient, BackendOptimizationRequest } from '../services/backendClient';
 
 export interface InternalVehicleRecord {
   id: string;
@@ -26,6 +27,12 @@ export class TrafficSimulationEngine {
   public config: SimulationConfig;
   public simulationSecond: number = 0;
   public isRunning: boolean = false;
+
+  // Backend Optimization Integration
+  public useBackendOptimizer: boolean = true;
+  public activeOptimizerSource: 'local' | 'backend' = 'local';
+  private cachedBackendRecommendation: { decision: OptimizationDecision; receivedAtSimSec: number } | null = null;
+  private isBackendCallPending: boolean = false;
 
   // Active Adaptive State
   public intersection: IntersectionData;
@@ -197,22 +204,25 @@ export class TrafficSimulationEngine {
       }
     });
 
-    // 2. Run Deterministic Adaptive Traffic Optimization
+    // 2. Dispatch Non-blocking Asynchronous Optimization to FastAPI Backend
+    this.dispatchAsyncBackendOptimization();
+
+    // 3. Run Deterministic Adaptive Traffic Optimization
     this.stepAdaptiveSignal();
 
-    // 3. Step Fixed-Time Baseline in Parallel
+    // 4. Step Fixed-Time Baseline in Parallel
     this.stepFixedSignal();
 
-    // 4. Process Vehicle Departures for Adaptive Intersection
+    // 5. Process Vehicle Departures for Adaptive Intersection
     this.processAdaptiveDepartures();
 
-    // 5. Process Vehicle Departures for Fixed Intersection
+    // 6. Process Vehicle Departures for Fixed Intersection
     this.processFixedDepartures();
 
-    // 6. Update Approach Metrics & Congestion
+    // 7. Update Approach Metrics & Congestion
     this.updateApproachMetrics();
 
-    // 7. Safety Invariant Assertion
+    // 8. Safety Invariant Assertion
     const safetyCheck = verifySignalSafety(getDirectionLights(this.intersection.currentPhase));
     if (!safetyCheck.isSafe) {
       this.intersection.safetyViolationDetected = true;
@@ -231,14 +241,30 @@ export class TrafficSimulationEngine {
     const current = this.intersection.currentPhase;
     this.intersection.phaseTimeElapsed += 1;
 
-    // Evaluate optimization recommendations
-    const optimization = runAdaptiveOptimization({
-      approaches: this.intersection.approaches,
-      currentPhase: current,
-      phaseElapsed: this.intersection.phaseTimeElapsed,
-      config: this.config,
-      emergencyDirection: this.intersection.emergencyDirection,
-    });
+    // Evaluate optimization recommendations: check if fresh backend recommendation is available
+    let optimization: OptimizationDecision;
+    const isCachedFresh =
+      this.cachedBackendRecommendation !== null &&
+      Math.abs(this.simulationSecond - this.cachedBackendRecommendation.receivedAtSimSec) <= 6;
+
+    if (
+      this.useBackendOptimizer &&
+      isCachedFresh &&
+      this.cachedBackendRecommendation &&
+      !this.intersection.emergencyActive
+    ) {
+      optimization = this.cachedBackendRecommendation.decision;
+      this.activeOptimizerSource = 'backend';
+    } else {
+      optimization = runAdaptiveOptimization({
+        approaches: this.intersection.approaches,
+        currentPhase: current,
+        phaseElapsed: this.intersection.phaseTimeElapsed,
+        config: this.config,
+        emergencyDirection: this.intersection.emergencyDirection,
+      });
+      this.activeOptimizerSource = 'local';
+    }
 
     this.intersection.overallCongestion = optimization.congestionStatus;
 
@@ -328,6 +354,92 @@ export class TrafficSimulationEngine {
 
     // Update countdown
     this.intersection.countdown = Math.max(0, this.intersection.phaseTimeTotal - this.intersection.phaseTimeElapsed);
+  }
+
+  /**
+   * Asynchronously dispatches current intersection telemetry to the FastAPI backend.
+   * Completely non-blocking to the 1-second simulation tick.
+   * Caches fresh recommendations and gracefully preserves local fallback if backend is offline.
+   */
+  private dispatchAsyncBackendOptimization(): void {
+    if (!this.useBackendOptimizer) return;
+    if (this.isBackendCallPending || backendClient.hasRequestInFlight()) return;
+
+    const approaches = this.intersection.approaches;
+    const nsVehicles = approaches.north.vehicleCount + approaches.south.vehicleCount;
+    const ewVehicles = approaches.east.vehicleCount + approaches.west.vehicleCount;
+    const nsDensity = Math.round((approaches.north.trafficDensity + approaches.south.trafficDensity) / 2);
+    const ewDensity = Math.round((approaches.east.trafficDensity + approaches.west.trafficDensity) / 2);
+    const nsMaxWaitTime = Math.max(approaches.north.currentWaitTime, approaches.south.currentWaitTime);
+    const ewMaxWaitTime = Math.max(approaches.east.currentWaitTime, approaches.west.currentWaitTime);
+
+    const req: BackendOptimizationRequest = {
+      nsVehicles,
+      ewVehicles,
+      nsDensity,
+      ewDensity,
+      nsMaxWaitTime,
+      ewMaxWaitTime,
+      currentPhase: this.intersection.currentPhase,
+      minGreen: this.config.minGreenTime,
+      maxGreen: this.config.maxGreenTime,
+      starvationThreshold: this.config.starvationThreshold,
+    };
+
+    this.isBackendCallPending = true;
+
+    backendClient
+      .requestOptimization(req)
+      .then((res) => {
+        if (res) {
+          const decision: OptimizationDecision = {
+            id: `opt-backend-${Date.now()}`,
+            timestamp: new Date().toLocaleTimeString(),
+            selectedPhase: res.selectedPhase,
+            targetState: res.selectedPhase === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN',
+            recommendedGreenDuration: res.recommendedGreenDuration,
+            congestionStatus: res.congestionStatus,
+            reason: res.reason,
+            inputs: {
+              nsVehicles,
+              ewVehicles,
+              nsDensity,
+              ewDensity,
+              nsMaxWaitTime,
+              ewMaxWaitTime,
+              currentPhase: this.intersection.currentPhase,
+            },
+            metrics: {
+              nsScore: res.metrics.nsScore,
+              ewScore: res.metrics.ewScore,
+              starvationDetected: res.reason.toLowerCase().includes('starvation'),
+              starvingDirection: res.reason.toLowerCase().includes('starvation')
+                ? res.selectedPhase === 'EAST_WEST'
+                  ? approaches.east.currentWaitTime >= approaches.west.currentWaitTime
+                    ? 'east'
+                    : 'west'
+                  : approaches.north.currentWaitTime >= approaches.south.currentWaitTime
+                  ? 'north'
+                  : 'south'
+                : null,
+            },
+          };
+
+          this.cachedBackendRecommendation = {
+            decision,
+            receivedAtSimSec: this.simulationSecond,
+          };
+          this.activeOptimizerSource = 'backend';
+        } else {
+          this.activeOptimizerSource = 'local';
+        }
+      })
+      .catch(() => {
+        this.activeOptimizerSource = 'local';
+      })
+      .finally(() => {
+        this.isBackendCallPending = false;
+      });
   }
 
   private stepFixedSignal(): void {
@@ -483,15 +595,21 @@ export class TrafficSimulationEngine {
     const severity = isStarvation ? 'warning' : 'info';
     const eventType = isStarvation ? 'STARVATION_PREVENTION' : 'OPTIMIZATION_CYCLE';
 
+    const sourceTag = this.activeOptimizerSource === 'backend' ? '[FastAPI Backend]' : '[Local Optimizer]';
+    const title = isStarvation
+      ? `${sourceTag} Anti-Starvation Threshold Triggered`
+      : `${sourceTag} Rule-Based Optimization Decision`;
+
     this.logActivity(
       eventType,
-      isStarvation ? 'Anti-Starvation Threshold Triggered' : 'Rule-Based Optimization Decision',
+      title,
       optimization.reason,
       {
         selectedPhase: optimization.selectedPhase,
         greenDuration: optimization.recommendedGreenDuration,
         nsScore: optimization.metrics.nsScore,
         ewScore: optimization.metrics.ewScore,
+        source: this.activeOptimizerSource,
       },
       severity
     );
@@ -579,6 +697,9 @@ export class TrafficSimulationEngine {
     this.fixedTotalWaitTimeServed = 0;
     this.fixedTotalVehiclesServed = 0;
     this.fixedPeakQueue = 0;
+    this.cachedBackendRecommendation = null;
+    this.activeOptimizerSource = 'local';
+    this.isBackendCallPending = false;
 
     this.queues = { north: [], south: [], east: [], west: [] };
     this.fixedQueues = { north: [], south: [], east: [], west: [] };

@@ -30,6 +30,8 @@ export const Navbar: React.FC = () => {
     backendStatus,
     checkBackendConnection,
     clearEmergency,
+    useBackendOptimizer,
+    activeOptimizerSource,
   } = useTraffic();
 
   const phaseColorMap = {
@@ -201,6 +203,32 @@ export const Navbar: React.FC = () => {
               <span>EMERGENCY: {intersection.emergencyDirection?.toUpperCase()} (Clear)</span>
             </button>
           )}
+
+          {/* Active Optimizer Status Badge */}
+          <div
+            className={`hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] border font-medium transition-all ${
+              !useBackendOptimizer
+                ? 'bg-slate-800 text-slate-300 border-slate-700'
+                : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                : backendStatus === 'offline'
+                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                : 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30'
+            }`}
+            title="Active Traffic Optimizer Source"
+          >
+            <Zap className="w-3.5 h-3.5 text-current" />
+            <span className="hidden xl:inline">Optimizer:</span>
+            <span className="font-semibold">
+              {!useBackendOptimizer
+                ? 'Local Active'
+                : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                ? 'Backend Active'
+                : backendStatus === 'offline'
+                ? 'Fallback Active'
+                : 'Probing...'}
+            </span>
+          </div>
 
           {/* FastAPI Backend Status */}
           <button

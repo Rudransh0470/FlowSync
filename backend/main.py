@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict
 import time
 
@@ -22,16 +22,21 @@ app.add_middleware(
 START_TIME = time.time()
 
 class OptimizationRequest(BaseModel):
-    nsVehicles: int
-    ewVehicles: int
-    nsDensity: int
-    ewDensity: int
-    nsMaxWaitTime: int
-    ewMaxWaitTime: int
-    currentPhase: str
-    minGreen: Optional[int] = 10
-    maxGreen: Optional[int] = 60
-    starvationThreshold: Optional[int] = 50
+    nsVehicles: int = Field(..., ge=0, description="Total queued vehicles on North and South approaches")
+    ewVehicles: int = Field(..., ge=0, description="Total queued vehicles on East and West approaches")
+    nsDensity: int = Field(..., ge=0, le=100, description="Average percentage density on North-South corridor (0-100%)")
+    ewDensity: int = Field(..., ge=0, le=100, description="Average percentage density on East-West corridor (0-100%)")
+    nsMaxWaitTime: int = Field(..., ge=0, description="Oldest waiting vehicle duration on North-South in seconds")
+    ewMaxWaitTime: int = Field(..., ge=0, description="Oldest waiting vehicle duration on East-West in seconds")
+    currentPhase: str = Field(..., description="Current active signal phase state")
+    minGreen: Optional[int] = Field(10, ge=1, description="Minimum green duration constraint in seconds")
+    maxGreen: Optional[int] = Field(60, ge=1, description="Maximum green duration constraint in seconds")
+    starvationThreshold: Optional[int] = Field(50, ge=1, description="Wait time threshold for anti-starvation override")
+
+class OptimizationMetrics(BaseModel):
+    nsScore: float
+    ewScore: float
+    starvationThreshold: float
 
 class OptimizationResponse(BaseModel):
     selectedPhase: str
@@ -39,7 +44,7 @@ class OptimizationResponse(BaseModel):
     congestionStatus: str
     reason: str
     algorithm: str
-    metrics: Dict[str, float]
+    metrics: OptimizationMetrics
 
 @app.get("/")
 def root():
@@ -64,13 +69,18 @@ def optimize_traffic(req: OptimizationRequest):
     Deterministic rule-based traffic signal optimization.
     Prioritizes queue demand and density while strictly preventing corridor starvation.
     """
+    min_green = req.minGreen if req.minGreen is not None else 10
+    max_green = req.maxGreen if req.maxGreen is not None else 60
+    if max_green < min_green:
+        max_green = min_green
+
+    starvation_threshold = req.starvationThreshold if req.starvationThreshold is not None else 50
+
+    # Calculate composite demand scores
     ns_score = round(req.nsVehicles * 2.0 + req.nsDensity * 0.5 + req.nsMaxWaitTime * 1.5)
     ew_score = round(req.ewVehicles * 2.0 + req.ewDensity * 0.5 + req.ewMaxWaitTime * 1.5)
 
-    starvation_threshold = req.starvationThreshold or 50
-    min_green = req.minGreen or 10
-    max_green = req.maxGreen or 60
-
+    # Congestion status determination
     total_veh = req.nsVehicles + req.ewVehicles
     max_density = max(req.nsDensity, req.ewDensity)
 
@@ -83,36 +93,67 @@ def optimize_traffic(req: OptimizationRequest):
     else:
         congestion = "LOW"
 
-    # Anti-starvation checks
-    if req.ewMaxWaitTime >= starvation_threshold:
+    selected = "NORTH_SOUTH"
+    recommended_green = min_green
+    reason = ""
+
+    # 1. Anti-starvation checks (Guaranteed priority if wait exceeds threshold)
+    if req.ewMaxWaitTime >= starvation_threshold and req.nsMaxWaitTime >= starvation_threshold:
+        # Both corridors starving: prioritize whichever approach has waited longer
+        if req.ewMaxWaitTime >= req.nsMaxWaitTime:
+            selected = "EAST_WEST"
+            recommended_green = min(max_green, max(min_green, round(min_green + req.ewVehicles * 2.2)))
+            reason = f"ANTI-STARVATION: Both corridors starving. East-West wait ({req.ewMaxWaitTime}s) >= North-South ({req.nsMaxWaitTime}s). Priority granted to East-West."
+        else:
+            selected = "NORTH_SOUTH"
+            recommended_green = min(max_green, max(min_green, round(min_green + req.nsVehicles * 2.2)))
+            reason = f"ANTI-STARVATION: Both corridors starving. North-South wait ({req.nsMaxWaitTime}s) >= East-West ({req.ewMaxWaitTime}s). Priority granted to North-South."
+    elif req.ewMaxWaitTime >= starvation_threshold:
         selected = "EAST_WEST"
         recommended_green = min(max_green, max(min_green, round(min_green + req.ewVehicles * 2.2)))
-        reason = f"ANTI-STARVATION: East-West waiting queue reached {req.ewMaxWaitTime}s (threshold: {starvation_threshold}s). Priority granted."
+        reason = f"ANTI-STARVATION OVERRIDE: East-West waiting queue reached {req.ewMaxWaitTime}s (threshold: {starvation_threshold}s). Priority granted to East-West."
     elif req.nsMaxWaitTime >= starvation_threshold:
         selected = "NORTH_SOUTH"
         recommended_green = min(max_green, max(min_green, round(min_green + req.nsVehicles * 2.2)))
-        reason = f"ANTI-STARVATION: North-South waiting queue reached {req.nsMaxWaitTime}s (threshold: {starvation_threshold}s). Priority granted."
-    else:
-        # Demand score comparison
-        if ew_score > ns_score * 1.25:
+        reason = f"ANTI-STARVATION OVERRIDE: North-South waiting queue reached {req.nsMaxWaitTime}s (threshold: {starvation_threshold}s). Priority granted to North-South."
+
+    # 2. Clearance phase resolution (When current phase is ALL_RED or transition clearance)
+    elif req.currentPhase == "ALL_RED" or "YELLOW" in req.currentPhase:
+        if ew_score > ns_score:
             selected = "EAST_WEST"
             extra = round(req.ewVehicles * 2.0 + req.ewDensity * 0.2)
             recommended_green = min(max_green, max(min_green, min_green + extra))
-            reason = f"DEMAND EXTENSION: East-West score ({ew_score}) exceeds North-South ({ns_score}) by 25%+ with {req.ewVehicles} vehicles queued."
-        elif ns_score > ew_score * 1.25:
+            reason = f"CLEARANCE RESOLUTION: East-West corridor selected post-clearance based on higher demand score ({ew_score} vs {ns_score})."
+        else:
             selected = "NORTH_SOUTH"
             extra = round(req.nsVehicles * 2.0 + req.nsDensity * 0.2)
             recommended_green = min(max_green, max(min_green, min_green + extra))
-            reason = f"DEMAND EXTENSION: North-South score ({ns_score}) exceeds East-West ({ew_score}) by 25%+ with {req.nsVehicles} vehicles queued."
-        else:
-            # Maintain current or pick highest
-            if "EAST_WEST" in req.currentPhase:
+            reason = f"CLEARANCE RESOLUTION: North-South corridor selected post-clearance based on higher demand score ({ns_score} vs {ew_score})."
+
+    # 3. Regular demand comparison with 25% hysteresis factor to prevent rapid cycling
+    else:
+        if "EAST_WEST" in req.currentPhase:
+            if ns_score > ew_score * 1.25:
+                selected = "NORTH_SOUTH"
+                extra = round(req.nsVehicles * 2.0 + req.nsDensity * 0.2)
+                recommended_green = min(max_green, max(min_green, min_green + extra))
+                reason = f"DYNAMIC EXTENSION: North-South demand score ({ns_score}) exceeded East-West ({ew_score}) by 25%+ with {req.nsVehicles} vehicles queued. Transitioning corridor."
+            else:
                 selected = "EAST_WEST"
-                recommended_green = min(max_green, max(min_green, round(min_green + req.ewVehicles * 1.5)))
+                extra = round(req.ewVehicles * 2.0 + req.ewDensity * 0.2)
+                recommended_green = min(max_green, max(min_green, min_green + extra))
                 reason = f"DEMAND RETENTION: East-West corridor flow maintained based on steady volume ({ew_score} pts)."
+        else:
+            # North-South active
+            if ew_score > ns_score * 1.25:
+                selected = "EAST_WEST"
+                extra = round(req.ewVehicles * 2.0 + req.ewDensity * 0.2)
+                recommended_green = min(max_green, max(min_green, min_green + extra))
+                reason = f"DYNAMIC EXTENSION: East-West demand score ({ew_score}) exceeded North-South ({ns_score}) by 25%+ with {req.ewVehicles} vehicles queued. Transitioning corridor."
             else:
                 selected = "NORTH_SOUTH"
-                recommended_green = min(max_green, max(min_green, round(min_green + req.nsVehicles * 1.5)))
+                extra = round(req.nsVehicles * 2.0 + req.nsDensity * 0.2)
+                recommended_green = min(max_green, max(min_green, min_green + extra))
                 reason = f"DEMAND RETENTION: North-South arterial flow maintained based on steady volume ({ns_score} pts)."
 
     return OptimizationResponse(
@@ -121,11 +162,11 @@ def optimize_traffic(req: OptimizationRequest):
         congestionStatus=congestion,
         reason=reason,
         algorithm="Deterministic Heuristic Queue-Weighted Scoring (No ML/Neural Network)",
-        metrics={
-            "nsScore": float(ns_score),
-            "ewScore": float(ew_score),
-            "starvationThreshold": float(starvation_threshold)
-        }
+        metrics=OptimizationMetrics(
+            nsScore=float(ns_score),
+            ewScore=float(ew_score),
+            starvationThreshold=float(starvation_threshold)
+        )
     )
 
 if __name__ == "__main__":
