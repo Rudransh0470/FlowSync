@@ -31,8 +31,10 @@ export class TrafficSimulationEngine {
   // Backend Optimization Integration
   public useBackendOptimizer: boolean = true;
   public activeOptimizerSource: 'local' | 'backend' = 'local';
-  private cachedBackendRecommendation: { decision: OptimizationDecision; receivedAtSimSec: number } | null = null;
+  public simulationEpoch: number = 0;
+  private cachedBackendRecommendation: { decision: OptimizationDecision; dispatchSimSec: number } | null = null;
   private isBackendCallPending: boolean = false;
+  private lastBackendDispatchSimSec: number = -10;
 
   // Active Adaptive State
   public intersection: IntersectionData;
@@ -245,7 +247,7 @@ export class TrafficSimulationEngine {
     let optimization: OptimizationDecision;
     const isCachedFresh =
       this.cachedBackendRecommendation !== null &&
-      Math.abs(this.simulationSecond - this.cachedBackendRecommendation.receivedAtSimSec) <= 6;
+      Math.abs(this.simulationSecond - this.cachedBackendRecommendation.dispatchSimSec) <= 6;
 
     if (
       this.useBackendOptimizer &&
@@ -359,11 +361,17 @@ export class TrafficSimulationEngine {
   /**
    * Asynchronously dispatches current intersection telemetry to the FastAPI backend.
    * Completely non-blocking to the 1-second simulation tick.
+   * Throttles dispatches to once every 2 simulation seconds per intersection.
    * Caches fresh recommendations and gracefully preserves local fallback if backend is offline.
    */
   private dispatchAsyncBackendOptimization(): void {
     if (!this.useBackendOptimizer) return;
+    if (this.simulationSecond - this.lastBackendDispatchSimSec < 2) return;
     if (this.isBackendCallPending || backendClient.hasRequestInFlight()) return;
+
+    const requestEpoch = this.simulationEpoch;
+    const dispatchSimSec = this.simulationSecond;
+    this.lastBackendDispatchSimSec = dispatchSimSec;
 
     const approaches = this.intersection.approaches;
     const nsVehicles = approaches.north.vehicleCount + approaches.south.vehicleCount;
@@ -391,6 +399,11 @@ export class TrafficSimulationEngine {
     backendClient
       .requestOptimization(req)
       .then((res) => {
+        // Discard response if simulation was reset in the interim or belongs to an older epoch
+        if (this.simulationEpoch !== requestEpoch) {
+          return;
+        }
+
         if (res) {
           const decision: OptimizationDecision = {
             id: `opt-backend-${Date.now()}`,
@@ -427,7 +440,7 @@ export class TrafficSimulationEngine {
 
           this.cachedBackendRecommendation = {
             decision,
-            receivedAtSimSec: this.simulationSecond,
+            dispatchSimSec,
           };
           this.activeOptimizerSource = 'backend';
         } else {
@@ -435,7 +448,9 @@ export class TrafficSimulationEngine {
         }
       })
       .catch(() => {
-        this.activeOptimizerSource = 'local';
+        if (this.simulationEpoch === requestEpoch) {
+          this.activeOptimizerSource = 'local';
+        }
       })
       .finally(() => {
         this.isBackendCallPending = false;
@@ -689,6 +704,7 @@ export class TrafficSimulationEngine {
   }
 
   public reset(): void {
+    this.simulationEpoch += 1;
     this.simulationSecond = 0;
     this.isRunning = false;
     this.totalWaitTimeServed = 0;
@@ -697,9 +713,15 @@ export class TrafficSimulationEngine {
     this.fixedTotalWaitTimeServed = 0;
     this.fixedTotalVehiclesServed = 0;
     this.fixedPeakQueue = 0;
+    this.lastBackendDispatchSimSec = -10;
     this.cachedBackendRecommendation = null;
     this.activeOptimizerSource = 'local';
-    this.isBackendCallPending = false;
+
+    // Preserve the in-flight lock lifecycle: only clear isBackendCallPending if no underlying request is active;
+    // if an async call is active, let its finally block clear it, and epoch comparison will discard its result.
+    if (!backendClient.hasRequestInFlight()) {
+      this.isBackendCallPending = false;
+    }
 
     this.queues = { north: [], south: [], east: [], west: [] };
     this.fixedQueues = { north: [], south: [], east: [], west: [] };

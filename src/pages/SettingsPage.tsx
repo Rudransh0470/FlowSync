@@ -176,16 +176,24 @@ export const SettingsPage: React.FC = () => {
                   className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
                     !useBackendOptimizer
                       ? 'bg-slate-800 text-slate-300 border-slate-700'
-                      : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                      : backendStatus === 'offline'
+                      ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                      : backendStatus === 'checking'
+                      ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30'
+                      : activeOptimizerSource === 'backend'
                       ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                      : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                      : 'bg-slate-800 text-slate-300 border-slate-700'
                   }`}
                 >
                   {!useBackendOptimizer
                     ? 'Local Optimizer Active'
-                    : activeOptimizerSource === 'backend' && backendStatus === 'connected'
+                    : backendStatus === 'offline'
+                    ? 'Backend Unavailable (Fallback Active)'
+                    : backendStatus === 'checking'
+                    ? 'Probing Backend...'
+                    : activeOptimizerSource === 'backend'
                     ? 'Backend Optimizer Active'
-                    : 'Backend Unavailable (Fallback Active)'}
+                    : 'Local Optimizer Active (Synced)'}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
