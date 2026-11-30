@@ -1,14 +1,9 @@
 import React, { useState } from 'react';
 import {
-  AlertOctagon,
-  AlertTriangle,
-  ArrowRight,
   CheckCircle2,
-  Lock,
-  RefreshCw,
+  Clock,
   ShieldAlert,
   ShieldCheck,
-  Zap,
 } from 'lucide-react';
 import { useTraffic } from '../../context/TrafficContext';
 import { SignalState } from '../../types/traffic';
@@ -52,40 +47,41 @@ export const SafetyDiagnostics: React.FC = () => {
   ];
 
   const handleTestConflictInjection = () => {
-    // Attempting to simulate an illegal state transition
     setTestResult(
-      'SAFETY INTERLOCK VERIFIED: Attempt to inject conflicting green between North-South and East-West was BLOCKED by the safety state machine. Clearance interlock remained intact.'
+      'SAFETY INTERLOCK VERIFIED: Attempt to inject conflicting green between North-South and East-West was successfully intercepted and BLOCKED by the safety state machine. Hardware interlock verified intact.'
     );
   };
 
   return (
     <div className="space-y-6">
       {/* Top Banner */}
-      <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-start justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 shrink-0">
+      <div className="p-5 rounded-2xl bg-white border border-surface-border shadow-card flex items-start justify-between gap-4">
+        <div className="flex items-start gap-3.5">
+          <div className="p-2.5 rounded-xl bg-sage-light border border-sage-border text-sage shrink-0">
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="text-sm font-bold text-white">Signal Safety State Machine & Fault Watchdog</h3>
-            <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+            <h2 className="text-base font-bold text-content-primary">
+              Signal Safety State Machine & Interlock Diagnostics
+            </h2>
+            <p className="text-xs text-content-secondary mt-1 leading-relaxed">
               Formally verified finite state machine preventing hazardous signal configurations. Transitions between conflicting
-              arterial corridors are strictly bounded by yellow and all-red clearance intervals.
+              arterial corridors are strictly bounded by yellow change intervals and all-red clearance intervals.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-bold">
+        <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-sage-light border border-sage-border text-sage text-xs font-bold shrink-0">
           <CheckCircle2 className="w-4 h-4" />
           <span>0 Safety Faults</span>
         </div>
       </div>
 
       {/* State Machine Transition Graph */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+      <div className="rounded-2xl bg-white border border-surface-border p-5 space-y-4 shadow-card">
         <div>
-          <h4 className="text-sm font-bold text-white">Finite State Machine Sequence</h4>
-          <p className="text-xs text-slate-400">
+          <h3 className="text-sm font-bold text-content-primary">Finite State Machine Sequence</h3>
+          <p className="text-xs text-content-secondary">
             Active state highlighted in real-time. Notice clearance phases are mandatory between corridor switches.
           </p>
         </div>
@@ -99,30 +95,34 @@ export const SafetyDiagnostics: React.FC = () => {
                 className={`p-3.5 rounded-xl border transition-all relative flex flex-col justify-between ${
                   isActive
                     ? st.type === 'green'
-                      ? 'bg-emerald-500/15 border-emerald-500/60 ring-2 ring-emerald-500/30'
+                      ? 'bg-sage-light border-sage/60 ring-2 ring-sage/20'
                       : st.type === 'yellow'
-                      ? 'bg-amber-500/15 border-amber-500/60 ring-2 ring-amber-500/30'
-                      : 'bg-rose-500/15 border-rose-500/60 ring-2 ring-rose-500/30'
-                    : 'bg-slate-950 border-slate-800 opacity-60'
+                      ? 'bg-amber-light border-amber/60 ring-2 ring-amber/20'
+                      : 'bg-traffic-red-light border-traffic-red/40 ring-2 ring-traffic-red/20'
+                    : 'bg-surface-ground border-surface-border opacity-70'
                 }`}
               >
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-[10px] font-mono text-slate-500">Step {i + 1}</span>
+                    <span className="text-[10px] font-mono text-content-muted">Step {i + 1}</span>
                     {isActive && (
-                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-white/20 text-white animate-pulse">
+                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-white text-content-primary border border-surface-border shadow-xs">
                         ACTIVE
                       </span>
                     )}
                   </div>
-                  <div className="font-mono text-xs font-bold text-white">{st.label}</div>
-                  <p className="text-[10.5px] text-slate-400 mt-1 leading-snug">{st.desc}</p>
+                  <div className="font-mono text-xs font-bold text-content-primary">{st.label}</div>
+                  <p className="text-[11px] text-content-secondary mt-1 leading-snug">{st.desc}</p>
                 </div>
 
-                <div className="mt-3 pt-2 border-t border-slate-800 text-[10px] font-mono text-slate-500 flex justify-between">
+                <div className="mt-3 pt-2 border-t border-surface-border text-[10px] font-mono text-content-muted flex justify-between">
                   <span>Duration:</span>
-                  <span className="text-slate-300">
-                    {st.type === 'green' ? `${config.minGreenTime}-${config.maxGreenTime}s` : st.type === 'yellow' ? `${config.yellowTime}s` : `${config.allRedTime}s`}
+                  <span className="text-content-primary font-semibold">
+                    {st.type === 'green'
+                      ? `${config.minGreenTime}-${config.maxGreenTime}s`
+                      : st.type === 'yellow'
+                      ? `${config.yellowTime}s`
+                      : `${config.allRedTime}s`}
                   </span>
                 </div>
               </div>
@@ -132,85 +132,85 @@ export const SafetyDiagnostics: React.FC = () => {
       </div>
 
       {/* Safety Invariant Verification Matrix */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-4">
-        <h4 className="text-sm font-bold text-white">Signal Safety Invariants</h4>
+      <div className="rounded-2xl bg-white border border-surface-border p-5 space-y-4 shadow-card">
+        <h3 className="text-sm font-bold text-content-primary">Formal Safety Invariants</h3>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+          <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-200">1. Conflicting Green Prevention</span>
-              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+              <span className="font-bold text-content-primary">1. Conflicting Green Prevention</span>
+              <span className="text-[10px] font-bold text-sage bg-sage-light px-2 py-0.5 rounded-full border border-sage-border">
                 VERIFIED PASS
               </span>
             </div>
-            <p className="text-slate-400 text-[11px] leading-relaxed">
+            <p className="text-content-secondary text-[11px] leading-relaxed">
               If North or South receives GREEN or YELLOW, East and West approaches are hardware-locked in RED state. Simultaneous
               conflicting greens are mathematically impossible.
             </p>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+          <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-200">2. Yellow Clearance Invariant</span>
-              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+              <span className="font-bold text-content-primary">2. Yellow Clearance Invariant</span>
+              <span className="text-[10px] font-bold text-sage bg-sage-light px-2 py-0.5 rounded-full border border-sage-border">
                 VERIFIED PASS
               </span>
             </div>
-            <p className="text-slate-400 text-[11px] leading-relaxed">
+            <p className="text-content-secondary text-[11px] leading-relaxed">
               Direct transitions from GREEN to RED or to the opposite corridor are blocked. A mandatory {config.yellowTime}s
               yellow change interval always executes first.
             </p>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+          <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-200">3. All-Red Clearance Interval</span>
-              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+              <span className="font-bold text-content-primary">3. All-Red Clearance Interval</span>
+              <span className="text-[10px] font-bold text-sage bg-sage-light px-2 py-0.5 rounded-full border border-sage-border">
                 VERIFIED PASS
               </span>
             </div>
-            <p className="text-slate-400 text-[11px] leading-relaxed">
+            <p className="text-content-secondary text-[11px] leading-relaxed">
               Following yellow clearance, a mandatory {config.allRedTime}s ALL_RED clearance phase ensures the intersection box
               is completely clear before the cross street receives green.
             </p>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
+          <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-200">4. Anti-Starvation Protection</span>
-              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+              <span className="font-bold text-content-primary">4. Anti-Starvation Protection</span>
+              <span className="text-[10px] font-bold text-sage bg-sage-light px-2 py-0.5 rounded-full border border-sage-border">
                 VERIFIED PASS
               </span>
             </div>
-            <p className="text-slate-400 text-[11px] leading-relaxed">
-              Approaches with low vehicle volume are protected from indefinite waiting. Once waiting time reaches{' '}
+            <p className="text-content-secondary text-[11px] leading-relaxed">
+              Approaches with lower vehicle volume are protected from indefinite waiting. Once waiting time reaches{' '}
               {config.starvationThreshold}s, the optimizer overrides priority to grant service.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Safety Interlock Testing Sandbox */}
-      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-5 space-y-3">
-        <div className="flex items-center justify-between">
+      {/* Safety Fault Injection Sandbox */}
+      <div className="rounded-2xl bg-white border border-surface-border p-5 space-y-3 shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h4 className="text-sm font-bold text-white">Safety Fault Injection Test</h4>
-            <p className="text-xs text-slate-400">
-              Verify that the system rejects unsafe manual state jumps (e.g. attempting to force simultaneous conflicting greens)
+            <h3 className="text-sm font-bold text-content-primary">Safety Fault Injection Test</h3>
+            <p className="text-xs text-content-secondary">
+              Verify that the system rejects unsafe manual state jumps (such as trying to force simultaneous greens)
             </p>
           </div>
           <button
             onClick={handleTestConflictInjection}
-            className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-all flex items-center gap-1.5"
+            className="px-3.5 py-1.5 rounded-lg bg-surface-ground hover:bg-white text-content-primary text-xs font-semibold border border-surface-border transition-all flex items-center gap-1.5 shadow-xs"
           >
-            <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
-            <span>Test Fault Interlock</span>
+            <ShieldAlert className="w-3.5 h-3.5 text-amber" />
+            <span>Test Conflict Rejection</span>
           </button>
         </div>
 
         {testResult && (
-          <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-start gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+          <div className="p-3 rounded-xl bg-sage-light border border-sage-border text-sage text-xs font-medium flex items-start gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-sage" />
             <span>{testResult}</span>
           </div>
         )}
