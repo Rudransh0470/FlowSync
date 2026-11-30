@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-slate-950 text-slate-100 font-sans;
+    overflow-x: hidden;
+  }
+}
+
+/* Custom glowing effects for traffic lights */
+.glow-red {
+  box-shadow: 0 0 15px 4px rgba(239, 68, 68, 0.7);
+}
+
+.glow-yellow {
+  box-shadow: 0 0 15px 4px rgba(245, 158, 11, 0.7);
+}
+
+.glow-green {
+  box-shadow: 0 0 15px 4px rgba(16, 185, 129, 0.7);
+}
+
+.glow-emergency {
+  box-shadow: 0 0 20px 6px rgba(59, 130, 246, 0.8);
+}
