@@ -107,11 +107,22 @@ export const GreenWaveControlPanel: React.FC = () => {
       };
     }
     if (!isBackendOnlineAndEnabled) {
+      if (corridorState.greenWaveSync?.communicationHealthy) {
+        return {
+          label:
+            corridorState.coordinatedNodes.length > 0
+              ? `Local Sync Active (${corridorState.coordinatedNodes.join(', ')})`
+              : 'Local Platoon Sync Armed',
+          badgeStyle: 'bg-[#EAF3EB] text-[#527C65] border-[#CDE3D2]',
+          detail:
+            'FastAPI backend offline; Stage 5.3 deterministic platoon Green-Wave synchronization running via local corridor bus.',
+        };
+      }
       return {
         label: 'Unavailable (Local Fallback Active)',
         badgeStyle: 'bg-[#FAF3E8] text-[#B88322] border-[#F2DFBE]',
         detail:
-          'FastAPI backend is offline or dispatch is disabled. Coordinated green-wave is unavailable; local fallback is running.',
+          'FastAPI backend and corridor sync bus unavailable. Each intersection runs local fallback rules.',
       };
     }
     if (anyEmergency) {
@@ -140,7 +151,7 @@ export const GreenWaveControlPanel: React.FC = () => {
       badgeStyle: 'bg-[#EAF3EB] text-[#527C65] border-[#CDE3D2]',
       detail: 'Monitoring transit buffers for approaching vehicle platoons.',
     };
-  }, [anyEmergency, anySpillback, corridorState.coordinatedNodes, corridorState.greenWaveEnabled, isBackendOnlineAndEnabled]);
+  }, [anyEmergency, anySpillback, corridorState.coordinatedNodes, corridorState.greenWaveEnabled, corridorState.greenWaveSync?.communicationHealthy, isBackendOnlineAndEnabled]);
 
   return (
     <div className="p-5 rounded-2xl bg-white border border-[#EAECE6] shadow-sm space-y-5">

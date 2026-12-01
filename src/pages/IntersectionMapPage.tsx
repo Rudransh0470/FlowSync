@@ -1,9 +1,13 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Pause, Play, Radio, RotateCcw, Server, StepForward } from 'lucide-react';
 import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalyticsPanel';
+import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
+import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
+import { DownstreamCongestionPanel } from '../components/corridor/DownstreamCongestionPanel';
 import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
+import { GreenWaveSyncPanel } from '../components/corridor/GreenWaveSyncPanel';
 import { StrategySelectorPanel } from '../components/corridor/StrategySelectorPanel';
 import { isPredictivePanelRelevant } from '../components/corridor/StrategyStatusBadge';
 import { PredictiveForecastPanel } from '../components/analytics/PredictiveForecastPanel';
@@ -146,6 +150,18 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Safety Interlocks, Emergency Preemption & Spillback Monitoring */}
       <CorridorSafetyMonitor />
+
+      {/* Stage 5.1 Informational Corridor Communication Status */}
+      <CorridorCommunicationPanel />
+
+      {/* Stage 5.2 Observational Vehicle Platoon Monitoring */}
+      <CorridorPlatoonPanel />
+
+      {/* Stage 5.3 Intelligent Green-Wave Synchronization Panel */}
+      <GreenWaveSyncPanel />
+
+      {/* Stage 5.4 Downstream Congestion & Spillback-Aware Capacity Panel */}
+      <DownstreamCongestionPanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

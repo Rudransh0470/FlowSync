@@ -88,6 +88,28 @@ export class IntersectionController {
   private backendRequestSequence: number = 0;
   private activeBackendRequestToken: number | null = null;
   private lastBackendDispatchSimSec: number = -10;
+  private activeGreenWaveAdvisory: {
+    recommendationId: string;
+    platoonId: string;
+    targetPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+    recommendedGreenDurationSec: number;
+    recommendedGreenStartSec: number;
+    recommendedGreenEndSec: number;
+    expectedArrivalSecond: number;
+    expiresAtSimSec: number;
+    confidenceScore: number;
+    hasEmergency: boolean;
+    epoch: number;
+    strategyVersion: number;
+  } | null = null;
+  private activeUpstreamSpillbackHold: {
+    blockedAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+    downstreamIntersectionId: string;
+    reason: string;
+    expiresAtSimSec: number;
+    epoch: number;
+    strategyVersion: number;
+  } | null = null;
 
   // Separate traffic flow accounting per benchmark mode
   private trafficBreakdown: TrafficFlowBreakdown = {
@@ -317,6 +339,8 @@ export class IntersectionController {
     this.activeBackendRequestToken = null;
     this.lastBackendDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
+    this.activeGreenWaveAdvisory = null;
+    this.activeUpstreamSpillbackHold = null;
 
     if (!this.externalBackendControl) {
       backendClient.invalidateOptimizationRequest();
@@ -477,6 +501,224 @@ export class IntersectionController {
     }
     this.cachedBackendRecommendation = null;
     this.activeOptimizerSource = 'local';
+  }
+
+  /**
+   * Accepts a local Stage 5.3 corridor Green-Wave advisory through full safety, bounds,
+   * epoch, strategy, expiration, emergency, and anti-starvation gates.
+   * Never bypasses clearances, min/max green, or local authoritative control.
+   */
+  public applyLocalGreenWaveAdvisory(
+    advisory: {
+      recommendationId: string;
+      platoonId: string;
+      targetPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+      recommendedGreenDurationSec: number;
+      recommendedGreenStartSec?: number;
+      recommendedGreenEndSec?: number;
+      expectedArrivalSecond: number;
+      expiresAtSimSec: number;
+      confidenceScore: number;
+      generatedAtSimSec: number;
+      hasEmergency?: boolean;
+    },
+    expectedEpoch: number
+  ): { applied: boolean; reason: string } {
+    if (this.simulationEpoch !== expectedEpoch) {
+      return { applied: false, reason: 'Stale simulation epoch' };
+    }
+    if (this.strategy === 'fixed') {
+      return { applied: false, reason: 'Fixed strategy ignores corridor green-wave recommendations' };
+    }
+    if (this.intersection.emergencyActive) {
+      return { applied: false, reason: 'Emergency preemption active on intersection' };
+    }
+    if (!Number.isFinite(advisory.generatedAtSimSec) || advisory.generatedAtSimSec > this.simulationSecond) {
+      return { applied: false, reason: 'Future-timestamped recommendation rejected' };
+    }
+    if (!Number.isFinite(advisory.expiresAtSimSec) || this.simulationSecond > advisory.expiresAtSimSec) {
+      return { applied: false, reason: 'Expired green-wave recommendation rejected' };
+    }
+    const hasEmergency = Boolean(advisory.hasEmergency);
+    const minConfidence = hasEmergency ? 0.01 : 0.48;
+    if (!Number.isFinite(advisory.confidenceScore) || advisory.confidenceScore < minConfidence) {
+      return { applied: false, reason: 'Low confidence green-wave recommendation rejected' };
+    }
+
+    const clearanceLead = Math.max(2, this.config.yellowTime + this.config.allRedTime);
+    const startSec = advisory.recommendedGreenStartSec ?? advisory.generatedAtSimSec;
+    const endSec =
+      advisory.recommendedGreenEndSec ?? startSec + advisory.recommendedGreenDurationSec;
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+      return { applied: false, reason: 'Invalid recommended green window bounds' };
+    }
+    if (this.simulationSecond < startSec - clearanceLead) {
+      this.activeGreenWaveAdvisory = null;
+      return {
+        applied: false,
+        reason: `Recommendation queued outside activation lead window (opens at T+${Math.max(0, startSec - clearanceLead)}s)`,
+      };
+    }
+
+    const minGreen = Math.max(1, this.config.minGreenTime);
+    const maxGreen = Math.max(minGreen, this.config.maxGreenTime);
+    const boundedDuration = Math.max(minGreen, Math.min(maxGreen, Math.round(advisory.recommendedGreenDurationSec)));
+    const targetState: SignalState =
+      advisory.targetPhase === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN';
+
+    const localBaseline = this.evaluateLocalStrategyDecision(this.intersection.currentPhase);
+    if (localBaseline.metrics.starvationDetected && localBaseline.selectedPhase !== advisory.targetPhase) {
+      this.activeGreenWaveAdvisory = null;
+      return {
+        applied: false,
+        reason: 'Anti-starvation protection reserves priority for opposing waiting traffic',
+      };
+    }
+
+    const candidateDecision: OptimizationDecision = {
+      ...localBaseline,
+      id: `gw-advisory-${this.id}-${advisory.recommendationId}`,
+      selectedPhase: advisory.targetPhase,
+      targetState,
+      recommendedGreenDuration: Math.max(
+        minGreen,
+        Math.min(
+          maxGreen,
+          localBaseline.selectedPhase === advisory.targetPhase
+            ? Math.max(localBaseline.recommendedGreenDuration, boundedDuration)
+            : boundedDuration
+        )
+      ),
+      reason: `Corridor Green-Wave advisory (${advisory.platoonId}) validated locally for ${advisory.targetPhase}.`,
+    };
+
+    const validation = validateOptimizationDecision({
+      decision: candidateDecision,
+      source: 'corridor',
+      intersectionId: this.id,
+      currentPhase: this.intersection.currentPhase,
+      phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+      config: this.config,
+      approaches: this.intersection.approaches,
+      emergencyActive: this.intersection.emergencyActive,
+      emergencyDirection: this.intersection.emergencyDirection,
+      checkedAtSimSec: this.simulationSecond,
+    });
+    this.lastSafetyValidation = validation;
+
+    if (!validation.valid) {
+      this.activeGreenWaveAdvisory = null;
+      this.recordSafetyRejection(
+        candidateDecision,
+        validation,
+        'Rejected local green-wave advisory; retained safe intersection strategy.'
+      );
+      return {
+        applied: false,
+        reason: validation.violations.map((v) => v.message).join(' | '),
+      };
+    }
+
+    this.activeGreenWaveAdvisory = {
+      recommendationId: advisory.recommendationId,
+      platoonId: advisory.platoonId,
+      targetPhase: advisory.targetPhase,
+      recommendedGreenDurationSec: boundedDuration,
+      recommendedGreenStartSec: startSec,
+      recommendedGreenEndSec: endSec,
+      expectedArrivalSecond: advisory.expectedArrivalSecond,
+      expiresAtSimSec: advisory.expiresAtSimSec,
+      confidenceScore: advisory.confidenceScore,
+      hasEmergency,
+      epoch: this.simulationEpoch,
+      strategyVersion: this.strategyVersion,
+    };
+
+    return {
+      applied: true,
+      reason: `Validated & active on ${this.id} until T+${advisory.expiresAtSimSec}s`,
+    };
+  }
+
+  public clearLocalGreenWaveAdvisory(expectedEpoch?: number): void {
+    if (expectedEpoch !== undefined && this.simulationEpoch !== expectedEpoch) {
+      return;
+    }
+    this.activeGreenWaveAdvisory = null;
+  }
+
+  /**
+   * Stage 5.4 Upstream Release Metering / Spillback Hold.
+   * Prevents an upstream controller from continuously pumping traffic into a
+   * saturated or recovering downstream link when safe opposing cross-street service
+   * is available, without ever violating clearances, min/max green, emergency, or starvation.
+   */
+  public applyLocalSpillbackHold(
+    hold: {
+      blockedAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+      downstreamIntersectionId: string;
+      reason: string;
+      expiresAtSimSec: number;
+    },
+    expectedEpoch: number
+  ): { applied: boolean; reason: string } {
+    if (this.simulationEpoch !== expectedEpoch) {
+      return { applied: false, reason: 'Stale simulation epoch' };
+    }
+    if (this.strategy === 'fixed') {
+      return { applied: false, reason: 'Fixed strategy ignores upstream spillback metering' };
+    }
+    if (this.intersection.emergencyActive) {
+      return { applied: false, reason: 'Emergency preemption active on intersection' };
+    }
+    if (!Number.isFinite(hold.expiresAtSimSec) || this.simulationSecond > hold.expiresAtSimSec) {
+      return { applied: false, reason: 'Expired spillback hold rejected' };
+    }
+
+    const a = this.intersection.approaches;
+    const blockedAxisWait =
+      hold.blockedAxis === 'NORTH_SOUTH'
+        ? Math.max(a.north.currentWaitTime, a.south.currentWaitTime)
+        : Math.max(a.east.currentWaitTime, a.west.currentWaitTime);
+    const blockedAxisMaxDensity =
+      hold.blockedAxis === 'NORTH_SOUTH'
+        ? Math.max(a.north.trafficDensity, a.south.trafficDensity)
+        : Math.max(a.east.trafficDensity, a.west.trafficDensity);
+    const guardWait = Math.min(25, Math.max(10, this.config.starvationThreshold - 4));
+    if (blockedAxisWait >= guardWait || blockedAxisMaxDensity >= 65) {
+      this.activeUpstreamSpillbackHold = null;
+      return {
+        applied: false,
+        reason: 'Local axis wait/density guard released upstream spillback hold to preserve local discharge',
+      };
+    }
+
+    const opposingQueue =
+      hold.blockedAxis === 'NORTH_SOUTH'
+        ? a.east.vehicleCount + a.west.vehicleCount
+        : a.north.vehicleCount + a.south.vehicleCount;
+    if (opposingQueue <= 0) {
+      this.activeUpstreamSpillbackHold = null;
+      return { applied: false, reason: 'Opposing cross-street empty; no safe alternative phase to meter onto' };
+    }
+
+    this.activeUpstreamSpillbackHold = {
+      blockedAxis: hold.blockedAxis,
+      downstreamIntersectionId: hold.downstreamIntersectionId,
+      reason: hold.reason,
+      expiresAtSimSec: hold.expiresAtSimSec,
+      epoch: this.simulationEpoch,
+      strategyVersion: this.strategyVersion,
+    };
+
+    return { applied: true, reason: `Upstream metering active toward ${hold.downstreamIntersectionId}` };
+  }
+
+  public clearLocalSpillbackHold(expectedEpoch?: number): void {
+    if (expectedEpoch !== undefined && this.simulationEpoch !== expectedEpoch) {
+      return;
+    }
+    this.activeUpstreamSpillbackHold = null;
   }
 
   /**
@@ -689,6 +931,164 @@ export class IntersectionController {
             Math.min(this.config.maxGreenTime, Math.round(optimization.recommendedGreenDuration))
           ),
         };
+      }
+    }
+
+    // Revalidate active Stage 5.3 Green-Wave advisory against live state before applying
+    if (this.activeGreenWaveAdvisory) {
+      const gw = this.activeGreenWaveAdvisory;
+      const clearanceLead = Math.max(2, this.config.yellowTime + this.config.allRedTime);
+      const advisoryValid =
+        gw.epoch === this.simulationEpoch &&
+        gw.strategyVersion === this.strategyVersion &&
+        this.strategy !== 'fixed' &&
+        !this.intersection.emergencyActive &&
+        this.simulationSecond <= gw.expiresAtSimSec &&
+        !optimization.metrics.starvationDetected;
+
+      if (!advisoryValid) {
+        this.activeGreenWaveAdvisory = null;
+      } else if (this.simulationSecond >= gw.recommendedGreenStartSec - clearanceLead) {
+        const gwTargetState: SignalState =
+          gw.targetPhase === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN';
+        const minGreen = Math.max(1, this.config.minGreenTime);
+        const maxGreen = Math.max(minGreen, this.config.maxGreenTime);
+        const remainingWindowTarget =
+          current === gwTargetState
+            ? this.intersection.phaseTimeElapsed + Math.max(0, gw.recommendedGreenEndSec - this.simulationSecond)
+            : gw.recommendedGreenDurationSec;
+        const combinedDuration = Math.max(
+          minGreen,
+          Math.min(
+            maxGreen,
+            optimization.selectedPhase === gw.targetPhase
+              ? Math.max(optimization.recommendedGreenDuration, gw.recommendedGreenDurationSec, remainingWindowTarget)
+              : Math.max(gw.recommendedGreenDurationSec, remainingWindowTarget)
+          )
+        );
+
+        const gwCandidate: OptimizationDecision = {
+          ...optimization,
+          selectedPhase: gw.targetPhase,
+          targetState: gwTargetState,
+          recommendedGreenDuration: combinedDuration,
+          reason: `${optimization.reason} [Green-Wave Sync: ${gw.platoonId}]`,
+          greenWave: {
+            eligible: true,
+            applied: true,
+            spillbackThrottled: false,
+            targetArrivalOffsetSec: Math.max(0, gw.expectedArrivalSecond - this.simulationSecond),
+            appliedBonus: Math.max(0, combinedDuration - optimization.recommendedGreenDuration),
+            approachingPlatoonSize: optimization.greenWave?.approachingPlatoonSize ?? 0,
+            suppressionReason: null,
+          },
+        };
+
+        const gwValidation = validateOptimizationDecision({
+          decision: gwCandidate,
+          source: 'corridor',
+          intersectionId: this.id,
+          currentPhase: current,
+          phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          approaches: this.intersection.approaches,
+          emergencyActive: this.intersection.emergencyActive,
+          emergencyDirection: this.intersection.emergencyDirection,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        this.lastSafetyValidation = gwValidation;
+
+        if (gwValidation.valid) {
+          optimization = gwCandidate;
+        } else {
+          this.activeGreenWaveAdvisory = null;
+          this.recordSafetyRejection(
+            gwCandidate,
+            gwValidation,
+            'Green-wave advisory failed live revalidation; fell back cleanly to local optimizer.'
+          );
+        }
+      }
+    }
+
+    // Revalidate active Stage 5.4 Upstream Spillback Metering Hold against live state & safety rules
+    if (this.activeUpstreamSpillbackHold) {
+      const hold = this.activeUpstreamSpillbackHold;
+      const a = this.intersection.approaches;
+      const blockedAxisWait =
+        hold.blockedAxis === 'NORTH_SOUTH'
+          ? Math.max(a.north.currentWaitTime, a.south.currentWaitTime)
+          : Math.max(a.east.currentWaitTime, a.west.currentWaitTime);
+      const blockedAxisMaxDensity =
+        hold.blockedAxis === 'NORTH_SOUTH'
+          ? Math.max(a.north.trafficDensity, a.south.trafficDensity)
+          : Math.max(a.east.trafficDensity, a.west.trafficDensity);
+      const opposingQueue =
+        hold.blockedAxis === 'NORTH_SOUTH'
+          ? a.east.vehicleCount + a.west.vehicleCount
+          : a.north.vehicleCount + a.south.vehicleCount;
+      const guardWait = Math.min(25, Math.max(10, this.config.starvationThreshold - 4));
+      const holdValid =
+        hold.epoch === this.simulationEpoch &&
+        hold.strategyVersion === this.strategyVersion &&
+        this.strategy !== 'fixed' &&
+        !this.intersection.emergencyActive &&
+        this.simulationSecond <= hold.expiresAtSimSec &&
+        !optimization.metrics.starvationDetected &&
+        blockedAxisWait < guardWait &&
+        blockedAxisMaxDensity < 65 &&
+        opposingQueue > 0;
+
+      if (!holdValid) {
+        this.activeUpstreamSpillbackHold = null;
+      } else {
+        const reliefAxis: 'NORTH_SOUTH' | 'EAST_WEST' =
+          hold.blockedAxis === 'NORTH_SOUTH' ? 'EAST_WEST' : 'NORTH_SOUTH';
+        const reliefState: SignalState =
+          reliefAxis === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN';
+        const minGreen = Math.max(1, this.config.minGreenTime);
+        const maxGreen = Math.max(minGreen, this.config.maxGreenTime);
+        const holdDuration =
+          optimization.selectedPhase === reliefAxis
+            ? Math.max(minGreen, Math.min(maxGreen, Math.max(optimization.recommendedGreenDuration, 22)))
+            : Math.max(minGreen, Math.min(maxGreen, 18));
+
+        const holdCandidate: OptimizationDecision = {
+          ...optimization,
+          selectedPhase: reliefAxis,
+          targetState: reliefState,
+          recommendedGreenDuration: holdDuration,
+          reason: `${optimization.reason} [Stage 5.4 Upstream Hold toward ${hold.downstreamIntersectionId}]`,
+          greenWave: {
+            eligible: false,
+            applied: false,
+            spillbackThrottled: true,
+            targetArrivalOffsetSec: 0,
+            appliedBonus: 0,
+            approachingPlatoonSize: 0,
+            suppressionReason: hold.reason,
+          },
+        };
+
+        const holdValidation = validateOptimizationDecision({
+          decision: holdCandidate,
+          source: 'corridor',
+          intersectionId: this.id,
+          currentPhase: current,
+          phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          approaches: this.intersection.approaches,
+          emergencyActive: this.intersection.emergencyActive,
+          emergencyDirection: this.intersection.emergencyDirection,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        this.lastSafetyValidation = holdValidation;
+
+        if (holdValidation.valid) {
+          optimization = holdCandidate;
+        } else {
+          this.activeUpstreamSpillbackHold = null;
+        }
       }
     }
 
@@ -1461,6 +1861,8 @@ export class IntersectionController {
     this.lastAcceptedBackendDispatchSimSec = -1;
     this.activeBackendRequestToken = null;
     this.activeOptimizerSource = 'local';
+    this.activeGreenWaveAdvisory = null;
+    this.activeUpstreamSpillbackHold = null;
 
     if (!this.externalBackendControl) {
       backendClient.invalidateOptimizationRequest();
@@ -1487,6 +1889,8 @@ export class IntersectionController {
   public triggerEmergency(direction: Direction): void {
     this.intersection.emergencyActive = true;
     this.intersection.emergencyDirection = direction;
+    this.activeGreenWaveAdvisory = null;
+    this.activeUpstreamSpillbackHold = null;
 
     this.logActivity(
       'EMERGENCY_OVERRIDE',

@@ -354,6 +354,10 @@ export interface CorridorState {
   forecastSummary?: CorridorForecastSummary | null;
   optimizationStrategy?: OptimizationStrategy;
   nodeStrategies?: Record<string, OptimizationStrategy>;
+  communication?: CorridorCommunicationSnapshot | null;
+  platoonSummary?: CorridorPlatoonSnapshot | null;
+  greenWaveSync?: CorridorGreenWaveSyncSummary | null;
+  spillbackSummary?: CorridorSpillbackSnapshot | null;
 }
 
 export interface CorridorNodeTelemetry {
@@ -474,4 +478,325 @@ export interface CorridorOptimizationResponse {
     totalInTransitFixed?: number;
   };
   decisions: Record<string, IntersectionOptimizationDecision>;
+}
+
+// Stage 5.1: Intelligent Corridor Communication Architecture Contracts
+
+export const CORRIDOR_MESSAGE_SCHEMA_VERSION = '1.0.0' as const;
+export const CORRIDOR_BROADCAST_TARGET = 'CORRIDOR_BROADCAST' as const;
+
+export type CorridorMessageType =
+  | 'TRAFFIC_TELEMETRY'
+  | 'QUEUE_UPDATE'
+  | 'SIGNAL_STATUS'
+  | 'DOWNSTREAM_STATUS'
+  | 'HEARTBEAT'
+  | 'PLATOON_DETECTED'
+  | 'GREEN_WAVE_RECOMMENDATION';
+
+export type CorridorMessageTarget = typeof CORRIDOR_BROADCAST_TARGET | string;
+
+export type NodeConnectivityStatus = 'connected' | 'degraded' | 'offline';
+
+export interface TrafficTelemetryMessagePayload {
+  queuesByDirection: Record<Direction, number>;
+  totalQueued: number;
+  arrivalsThisSec: number | null;
+  departuresThisSec: number | null;
+  arrivalRatePerMin: number | null;
+  departureRatePerMin: number | null;
+  densityByDirection: Record<Direction, number>;
+  maxDensityPct: number;
+  averageWaitTimeSec: number;
+  simulationSecond: number;
+}
+
+export interface QueueUpdateMessagePayload {
+  queuesByDirection: Record<Direction, number>;
+  totalQueued: number;
+  densityByDirection: Record<Direction, number>;
+  maxDensityPct: number;
+  averageWaitTimeSec: number;
+  simulationSecond: number;
+}
+
+export interface SignalStatusMessagePayload {
+  currentPhase: SignalState;
+  targetPhase: SignalState;
+  phaseTimeElapsedSec: number;
+  remainingGreenTimeSec: number | null;
+  emergencyActive: boolean;
+  optimizationStrategy: OptimizationStrategy;
+  simulationSecond: number;
+}
+
+export interface DownstreamStatusMessagePayload {
+  downstreamIntersectionId: string;
+  linkId: string;
+  downstreamQueueTotal: number | null;
+  downstreamApproachQueue: number | null;
+  downstreamDensityPct: number | null;
+  inTransitCount: number;
+  simulationSecond: number;
+}
+
+export interface HeartbeatMessagePayload {
+  optimizationStrategy: OptimizationStrategy;
+  emergencyActive: boolean;
+  simulationSecond: number;
+}
+
+export type PlatoonStatus = 'detected' | 'in_transit' | 'approaching' | 'arrived' | 'expired';
+
+export type PlatoonConfidenceLevel = 'low' | 'medium' | 'high' | 'unavailable';
+
+export interface PlatoonDetectedMessagePayload {
+  platoonId: string;
+  originIntersectionId: string;
+  destinationIntersectionId: string;
+  linkId: string;
+  direction: Direction;
+  estimatedVehicleCount: number;
+  departureSecond: number;
+  expectedArrivalSecond: number | null;
+  confidenceLevel: PlatoonConfidenceLevel;
+  confidenceScore: number | null;
+  simulationSecond: number;
+}
+
+export type GreenWaveRecommendationStatus =
+  | 'pending'
+  | 'applied'
+  | 'rejected'
+  | 'rejected_congestion'
+  | 'pending_recovery'
+  | 'expired';
+
+export interface GreenWaveRecommendationMessagePayload {
+  recommendationId: string;
+  platoonId: string;
+  originIntersectionId: string;
+  targetIntersectionId: string;
+  direction: Direction;
+  targetPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  expectedArrivalSecond: number;
+  recommendedGreenStartSec: number;
+  recommendedGreenEndSec: number;
+  recommendedGreenDurationSec: number;
+  expiresAtSimSec: number;
+  confidenceScore: number;
+  confidenceLevel: PlatoonConfidenceLevel;
+  explanation: string;
+  simulationSecond: number;
+}
+
+export interface CorridorMessagePayloadMap {
+  TRAFFIC_TELEMETRY: TrafficTelemetryMessagePayload;
+  QUEUE_UPDATE: QueueUpdateMessagePayload;
+  SIGNAL_STATUS: SignalStatusMessagePayload;
+  DOWNSTREAM_STATUS: DownstreamStatusMessagePayload;
+  HEARTBEAT: HeartbeatMessagePayload;
+  PLATOON_DETECTED: PlatoonDetectedMessagePayload;
+  GREEN_WAVE_RECOMMENDATION: GreenWaveRecommendationMessagePayload;
+}
+
+export type CorridorMessage<T extends CorridorMessageType = CorridorMessageType> = {
+  messageId: string;
+  sourceIntersectionId: string;
+  destination: CorridorMessageTarget;
+  messageType: T;
+  simulationSecond: number;
+  sequenceNumber: number;
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  payload: CorridorMessagePayloadMap[T];
+};
+
+export interface CorridorNodeCommHealth {
+  intersectionId: string;
+  status: NodeConnectivityStatus;
+  lastPublishedSimSec: number | null;
+  lastDeliveredSimSec: number | null;
+  lastSequenceNumber: number;
+  messagesPublished: number;
+  messagesDelivered: number;
+  messagesRejected: number;
+  duplicateMessages: number;
+  staleMessages: number;
+}
+
+export interface CorridorCommunicationMetrics {
+  messagesPublished: number;
+  messagesDelivered: number;
+  messagesRejected: number;
+  duplicateMessages: number;
+  staleMessages: number;
+  lastSuccessfulCommSimSec: number | null;
+  serviceAvailable: boolean;
+  lastError: string | null;
+  nodeHealth: Record<string, CorridorNodeCommHealth>;
+}
+
+export interface CorridorMessageReceipt {
+  message: CorridorMessage;
+  deliveredTo: string[];
+  accepted: boolean;
+  rejectionReason: string | null;
+}
+
+export interface CorridorCommunicationSnapshot {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationSecond: number;
+  connectedIntersectionIds: string[];
+  metrics: CorridorCommunicationMetrics;
+  recentMessages: CorridorMessageReceipt[];
+  latestTelemetryByIntersection: Record<string, TrafficTelemetryMessagePayload>;
+  latestSignalStatusByIntersection: Record<string, SignalStatusMessagePayload>;
+}
+
+// Stage 5.2: Deterministic Vehicle Platoon Detection & Tracking
+
+export interface PlatoonDetectionConfig {
+  minPlatoonSize: number;
+  departureWindowSec: number;
+  maxGapSec: number;
+  approachingThresholdSec: number;
+  expirationGraceSec: number;
+  maxTrackedPlatoons: number;
+}
+
+export interface TrackedPlatoon {
+  platoonId: string;
+  originIntersectionId: string;
+  destinationIntersectionId: string;
+  linkId: string;
+  direction: Direction;
+  vehicleIds: string[];
+  estimatedVehicleCount: number;
+  arrivedVehicleCount: number;
+  firstDepartureSecond: number;
+  lastDepartureSecond: number;
+  expectedArrivalSecond: number | null;
+  minExpectedArrivalSecond: number | null;
+  maxExpectedArrivalSecond: number | null;
+  estimatedTravelTimeSec: number | null;
+  remainingTravelTimeSec: number | null;
+  status: PlatoonStatus;
+  confidenceLevel: PlatoonConfidenceLevel;
+  confidenceScore: number | null;
+  hasEmergency: boolean;
+  lastUpdatedSecond: number;
+}
+
+export interface CorridorPlatoonSnapshot {
+  config: PlatoonDetectionConfig;
+  simulationSecond: number;
+  activePlatoons: TrackedPlatoon[];
+  recentPlatoons: TrackedPlatoon[];
+  totalDetectedCount: number;
+  totalArrivedCount: number;
+  totalExpiredCount: number;
+  lastDetectionSecond: number | null;
+}
+
+// Stage 5.3: Intelligent Green-Wave Synchronization Contracts
+
+export interface GreenWaveRecommendation {
+  recommendationId: string;
+  platoonId: string;
+  originIntersectionId: string;
+  targetIntersectionId: string;
+  direction: Direction;
+  targetPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  generatedAtSimSec: number;
+  expiresAtSimSec: number;
+  expectedArrivalSecond: number;
+  remainingTravelTimeSec: number;
+  recommendedGreenStartSec: number;
+  recommendedGreenEndSec: number;
+  recommendedGreenDurationSec: number;
+  confidenceScore: number;
+  confidenceLevel: PlatoonConfidenceLevel;
+  status: GreenWaveRecommendationStatus;
+  appliedToController: boolean;
+  statusReason: string;
+  explanation: string;
+}
+
+export interface CorridorGreenWaveSyncSummary {
+  enabled: boolean;
+  simulationSecond: number;
+  activeRecommendations: GreenWaveRecommendation[];
+  recentRecommendations: GreenWaveRecommendation[];
+  totalGenerated: number;
+  totalApplied: number;
+  totalRejected: number;
+  totalRejectedCongestion?: number;
+  totalPendingRecovery?: number;
+  totalExpired: number;
+  platoonVehiclesArrivedOnGreen: number;
+  platoonVehiclesArrivedTotal: number;
+  communicationHealthy: boolean;
+  lastSyncSimSec: number | null;
+}
+
+// Stage 5.4: Downstream Congestion & Spillback-Aware Optimization Contracts
+
+export type SpillbackRiskLevel = 'NONE' | 'ELEVATED' | 'HIGH' | 'CRITICAL' | 'UNKNOWN';
+
+export type DownstreamCapacityStatus =
+  | 'AVAILABLE'
+  | 'CONSTRAINED'
+  | 'RECOVERING'
+  | 'SATURATED'
+  | 'UNAVAILABLE';
+
+export interface SpillbackConfig {
+  nominalApproachCapacityVehicles: number;
+  warningOccupancyPct: number;
+  spillbackBlockOccupancyPct: number;
+  recoveryOccupancyPct: number;
+  minAvailableCapacityVehicles: number;
+  maxTelemetryAgeSec: number;
+  predictionHorizonSec: number;
+}
+
+export interface DownstreamLinkCapacityEstimate {
+  linkId: string;
+  originIntersectionId: string;
+  destinationIntersectionId: string;
+  direction: Direction;
+  // Measured live simulation values (null when telemetry missing/stale)
+  measuredQueueVehicles: number | null;
+  measuredDensityPct: number | null;
+  measuredOpposingQueueVehicles: number | null;
+  measuredActivePhase: SignalState | null;
+  inTransitVehicles: number;
+  telemetryAgeSec: number | null;
+  telemetryFresh: boolean;
+  // Deterministic estimates
+  nominalCapacityVehicles: number;
+  estimatedArrivingVehicles: number;
+  estimatedDischargeVehicles: number;
+  projectedOccupancyVehicles: number | null;
+  projectedOccupancyPct: number | null;
+  availableCapacityVehicles: number | null;
+  currentOccupancyPct: number | null;
+  capacityStatus: DownstreamCapacityStatus;
+  spillbackRisk: SpillbackRiskLevel;
+  spillbackPredicted: boolean;
+  recoveringFromSpillback: boolean;
+  circularWaitDetected: boolean;
+  decisionReason: string;
+}
+
+export interface CorridorSpillbackSnapshot {
+  config: SpillbackConfig;
+  simulationSecond: number;
+  protectionEnabled: boolean;
+  linkEstimates: DownstreamLinkCapacityEstimate[];
+  saturatedLinkCount: number;
+  recoveringLinkCount: number;
+  totalSpillbackBlocks: number;
+  spillbackIncidentsObserved: number;
+  circularWaitPreventionCount: number;
 }

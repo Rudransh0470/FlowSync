@@ -1,16 +1,22 @@
 import {
   AIActivityLogEntry,
+  CORRIDOR_BROADCAST_TARGET,
   CongestionForecast,
   CongestionStatus,
+  CorridorCommunicationSnapshot,
   CorridorDemandPolicy,
   CorridorForecastSummary,
+  CorridorGreenWaveSyncSummary,
   CorridorLinkState,
   CorridorLinkTelemetry,
   CorridorNodeTelemetry,
   CorridorOptimizationRequest,
+  CorridorPlatoonSnapshot,
+  CorridorSpillbackSnapshot,
   CorridorState,
   CorridorTransitRecord,
   Direction,
+  DownstreamLinkCapacityEstimate,
   ForecastRiskLevel,
   GreenWaveConfig,
   InteriorDemandMode,
@@ -18,10 +24,24 @@ import {
   IntersectionControllerState,
   OptimizationDecision,
   OptimizationStrategy,
+  PlatoonDetectionConfig,
   SimulationConfig,
+  SpillbackConfig,
+  TrackedPlatoon,
 } from '../types/traffic';
 import { backendClient, BackendPredictionRequest } from '../services/backendClient';
+import {
+  CorridorMessageTransport,
+  InMemoryCorridorCommunicationService,
+  createCorridorMessage,
+} from './corridorCommunication';
 import { DepartureOutcome, IntersectionController } from './intersectionController';
+import {
+  DestinationCoordinationContext,
+  GreenWaveCoordinator,
+} from './greenWaveCoordinator';
+import { CorridorPlatoonTracker } from './platoonTracker';
+import { CorridorSpillbackMonitor } from './spillbackProtection';
 import { maxRiskLevel } from './predictionEngine';
 import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
@@ -50,6 +70,10 @@ export interface CorridorCoordinatorOptions {
   greenWaveEnabled?: boolean;
   greenWaveConfig?: Partial<Omit<GreenWaveConfig, 'enabled'>>;
   strategy?: OptimizationStrategy;
+  communicationTransport?: CorridorMessageTransport;
+  platoonConfig?: Partial<PlatoonDetectionConfig>;
+  spillbackConfig?: Partial<SpillbackConfig>;
+  enableSpillbackProtection?: boolean;
 }
 
 export interface DetectedPlatoon {
@@ -154,6 +178,14 @@ export class CorridorCoordinator {
   private readonly controllers: Map<string, IntersectionController> = new Map();
   private readonly links: InternalCorridorLink[] = [];
   private readonly outgoingLinkIndex: Map<string, InternalCorridorLink> = new Map();
+  private readonly communicationService: CorridorMessageTransport;
+  private readonly commSequenceByNode: Map<string, number> = new Map();
+  private readonly platoonTracker: CorridorPlatoonTracker;
+  private readonly greenWaveCoordinator: GreenWaveCoordinator = new GreenWaveCoordinator();
+  private readonly spillbackMonitor: CorridorSpillbackMonitor;
+  private readonly enableSpillbackProtection: boolean;
+  private platoonVehiclesArrivedTotal: number = 0;
+  private platoonVehiclesArrivedOnGreen: number = 0;
 
   constructor(options: CorridorCoordinatorOptions = {}) {
     this.corridorId = options.corridorId ?? 'corridor-main-street';
@@ -277,6 +309,19 @@ export class CorridorCoordinator {
       this.links.push(link);
       this.outgoingLinkIndex.set(this.makeRouteKey(config.fromIntersectionId, config.fromDepartureDirection), link);
     });
+
+    this.communicationService =
+      options.communicationTransport ??
+      new InMemoryCorridorCommunicationService({
+        intersectionIds: this.orderedNodeIds,
+      });
+    this.orderedNodeIds.forEach((id) => this.commSequenceByNode.set(id, 0));
+    this.platoonTracker = new CorridorPlatoonTracker(options.platoonConfig);
+    this.enableSpillbackProtection = options.enableSpillbackProtection ?? true;
+    this.spillbackMonitor = new CorridorSpillbackMonitor({
+      spillbackBlockOccupancyPct: this.greenWaveConfig.spillbackDensityThreshold,
+      ...options.spillbackConfig,
+    });
   }
 
   private makeRouteKey(intersectionId: string, direction: Direction): string {
@@ -369,7 +414,10 @@ export class CorridorCoordinator {
       this.activeCoordinatedNodes = [];
       this.orderedNodeIds.forEach((id) => {
         const ctrl = this.controllers.get(id);
-        if (ctrl) ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
+        if (ctrl) {
+          ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
+          ctrl.clearLocalGreenWaveAdvisory(ctrl.simulationEpoch);
+        }
       });
     }
   }
@@ -482,10 +530,467 @@ export class CorridorCoordinator {
     // 3. Deliver vehicles whose transit duration has completed at tick `t`
     this.deliverMaturedTransitVehicles(t);
 
+    // 3.25 Detect & track vehicle platoons from real transit buffers (strictly observational)
+    const newlyDetectedPlatoons = this.updatePlatoonTracking(t);
+
+    // 3.5 Publish informational intersection-to-intersection telemetry (strictly read-only to signal state)
+    this.publishCorridorTelemetry(t, newlyDetectedPlatoons);
+
+    // 3.75 Stage 5.3 Intelligent Green-Wave Synchronization via Stage 5.1/5.2 telemetry
+    this.synchronizeGreenWaveCorridor(t);
+
     // 4. Batched non-blocking congestion prediction refresh (keeps local deterministic fallback when offline)
     this.dispatchAsyncCorridorPrediction(approachingByDest);
 
     return this.getCorridorState();
+  }
+
+  private updatePlatoonTracking(simSec: number): TrackedPlatoon[] {
+    try {
+      const inputs = this.links.map((link) => ({
+        linkId: link.config.id,
+        originIntersectionId: link.config.fromIntersectionId,
+        destinationIntersectionId: link.config.toIntersectionId,
+        direction: link.config.fromDepartureDirection,
+        currentTravelTimeSec: this.computeTravelTimeSec(link.config, 'adaptive'),
+        activeRecords: link.adaptiveInTransit,
+        deliveredVehicleIds: link.deliveredAdaptiveIds,
+      }));
+      return this.platoonTracker.updateFromLinks(simSec, inputs);
+    } catch {
+      return [];
+    }
+  }
+
+  private nextCommSequence(intersectionId: string): number {
+    const next = (this.commSequenceByNode.get(intersectionId) ?? 0) + 1;
+    this.commSequenceByNode.set(intersectionId, next);
+    return next;
+  }
+
+  /**
+   * Publishes existing controller telemetry into the corridor communication service.
+   * Informational only in Stage 5.1: must never throw, block simulation, or alter signal control.
+   */
+  private publishCorridorTelemetry(simSec: number, newlyDetectedPlatoons: TrackedPlatoon[] = []): void {
+    try {
+      this.orderedNodeIds.forEach((id) => {
+        const ctrl = this.controllers.get(id);
+        if (!ctrl) return;
+
+        const inter = ctrl.intersection;
+        const approaches = inter.approaches;
+        const history = ctrl.getTelemetryHistory();
+        const latestSample = history.length > 0 ? history[history.length - 1] : null;
+        const forecast = ctrl.getForecast();
+        const maxDensityPct = Math.max(
+          approaches.north.trafficDensity,
+          approaches.south.trafficDensity,
+          approaches.east.trafficDensity,
+          approaches.west.trafficDensity
+        );
+
+        const queuesByDirection = {
+          north: approaches.north.vehicleCount,
+          south: approaches.south.vehicleCount,
+          east: approaches.east.vehicleCount,
+          west: approaches.west.vehicleCount,
+        };
+        const densityByDirection = {
+          north: approaches.north.trafficDensity,
+          south: approaches.south.trafficDensity,
+          east: approaches.east.trafficDensity,
+          west: approaches.west.trafficDensity,
+        };
+
+        this.communicationService.publish(
+          createCorridorMessage({
+            sourceIntersectionId: id,
+            destination: CORRIDOR_BROADCAST_TARGET,
+            messageType: 'TRAFFIC_TELEMETRY',
+            simulationSecond: simSec,
+            sequenceNumber: this.nextCommSequence(id),
+            payload: {
+              queuesByDirection,
+              totalQueued: inter.totalVehiclesQueued,
+              arrivalsThisSec: latestSample && latestSample.second === simSec ? latestSample.arrivals : null,
+              departuresThisSec: latestSample && latestSample.second === simSec ? latestSample.departures : null,
+              arrivalRatePerMin: forecast ? forecast.arrivalRatePerMin : null,
+              departureRatePerMin: forecast ? forecast.departureRatePerMin : null,
+              densityByDirection,
+              maxDensityPct,
+              averageWaitTimeSec: inter.averageWaitTimeOverall,
+              simulationSecond: simSec,
+            },
+          }),
+          simSec
+        );
+
+        const remainingGreenTimeSec =
+          inter.currentPhase === 'NORTH_SOUTH_GREEN' || inter.currentPhase === 'EAST_WEST_GREEN'
+            ? inter.countdown
+            : null;
+
+        this.communicationService.publish(
+          createCorridorMessage({
+            sourceIntersectionId: id,
+            destination: CORRIDOR_BROADCAST_TARGET,
+            messageType: 'SIGNAL_STATUS',
+            simulationSecond: simSec,
+            sequenceNumber: this.nextCommSequence(id),
+            payload: {
+              currentPhase: inter.currentPhase,
+              targetPhase: inter.targetPhase,
+              phaseTimeElapsedSec: inter.phaseTimeElapsed,
+              remainingGreenTimeSec,
+              emergencyActive: inter.emergencyActive,
+              optimizationStrategy: ctrl.getStrategy(),
+              simulationSecond: simSec,
+            },
+          }),
+          simSec
+        );
+
+        if (simSec === 1 || simSec % 2 === 0) {
+          this.communicationService.publish(
+            createCorridorMessage({
+              sourceIntersectionId: id,
+              destination: CORRIDOR_BROADCAST_TARGET,
+              messageType: 'QUEUE_UPDATE',
+              simulationSecond: simSec,
+              sequenceNumber: this.nextCommSequence(id),
+              payload: {
+                queuesByDirection,
+                totalQueued: inter.totalVehiclesQueued,
+                densityByDirection,
+                maxDensityPct,
+                averageWaitTimeSec: inter.averageWaitTimeOverall,
+                simulationSecond: simSec,
+              },
+            }),
+            simSec
+          );
+        }
+
+        if (simSec === 1 || simSec % 5 === 0) {
+          this.communicationService.publish(
+            createCorridorMessage({
+              sourceIntersectionId: id,
+              destination: CORRIDOR_BROADCAST_TARGET,
+              messageType: 'HEARTBEAT',
+              simulationSecond: simSec,
+              sequenceNumber: this.nextCommSequence(id),
+              payload: {
+                optimizationStrategy: ctrl.getStrategy(),
+                emergencyActive: inter.emergencyActive,
+                simulationSecond: simSec,
+              },
+            }),
+            simSec
+          );
+        }
+      });
+
+      // Publish directed link downstream status from downstream node to upstream neighbor
+      this.links.forEach((link) => {
+        const upstreamId = link.config.fromIntersectionId;
+        const downstreamId = link.config.toIntersectionId;
+        const downstreamCtrl = this.controllers.get(downstreamId);
+        const approachDir = link.config.toArrivalDirection;
+
+        this.communicationService.publish(
+          createCorridorMessage({
+            sourceIntersectionId: downstreamId,
+            destination: upstreamId,
+            messageType: 'DOWNSTREAM_STATUS',
+            simulationSecond: simSec,
+            sequenceNumber: this.nextCommSequence(downstreamId),
+            payload: {
+              downstreamIntersectionId: downstreamId,
+              linkId: link.config.id,
+              downstreamQueueTotal: downstreamCtrl ? downstreamCtrl.intersection.totalVehiclesQueued : null,
+              downstreamApproachQueue: downstreamCtrl
+                ? downstreamCtrl.intersection.approaches[approachDir].vehicleCount
+                : null,
+              downstreamDensityPct: downstreamCtrl
+                ? downstreamCtrl.intersection.approaches[approachDir].trafficDensity
+                : null,
+              inTransitCount: link.adaptiveInTransit.length,
+              simulationSecond: simSec,
+            },
+          }),
+          simSec
+        );
+      });
+
+      // Publish PLATOON_DETECTED events when new platoons form on corridor links
+      newlyDetectedPlatoons.forEach((platoon) => {
+        this.communicationService.publish(
+          createCorridorMessage({
+            sourceIntersectionId: platoon.originIntersectionId,
+            destination: platoon.destinationIntersectionId,
+            messageType: 'PLATOON_DETECTED',
+            simulationSecond: simSec,
+            sequenceNumber: this.nextCommSequence(platoon.originIntersectionId),
+            payload: {
+              platoonId: platoon.platoonId,
+              originIntersectionId: platoon.originIntersectionId,
+              destinationIntersectionId: platoon.destinationIntersectionId,
+              linkId: platoon.linkId,
+              direction: platoon.direction,
+              estimatedVehicleCount: platoon.estimatedVehicleCount,
+              departureSecond: platoon.firstDepartureSecond,
+              expectedArrivalSecond: platoon.expectedArrivalSecond,
+              confidenceLevel: platoon.confidenceLevel,
+              confidenceScore: platoon.confidenceScore,
+              simulationSecond: simSec,
+            },
+          }),
+          simSec
+        );
+      });
+    } catch {
+      // Communication failure must never stop or alter traffic signal control
+    }
+  }
+
+  /**
+   * Evaluates tracked corridor platoons against downstream safety/fairness gates,
+   * routes valid recommendations via Stage 5.1 communication, and asks destination
+   * controllers to validate and confirm application cleanly.
+   */
+  private synchronizeGreenWaveCorridor(simSec: number): void {
+    try {
+      const commSnapshot = this.communicationService.getHealthSnapshot(simSec);
+      const commHealthy = commSnapshot.metrics.serviceAvailable;
+
+      const destinations = new Map<string, DestinationCoordinationContext>();
+      this.orderedNodeIds.forEach((id) => {
+        const ctrl = this.controllers.get(id);
+        if (!ctrl) return;
+        const a = ctrl.intersection.approaches;
+        destinations.set(id, {
+          intersectionId: id,
+          strategy: ctrl.getStrategy(),
+          currentPhase: ctrl.intersection.currentPhase,
+          phaseTimeElapsed: ctrl.intersection.phaseTimeElapsed,
+          emergencyActive: ctrl.intersection.emergencyActive,
+          config: ctrl.config,
+          queuesByDirection: {
+            north: a.north.vehicleCount,
+            south: a.south.vehicleCount,
+            east: a.east.vehicleCount,
+            west: a.west.vehicleCount,
+          },
+          densityByDirection: {
+            north: a.north.trafficDensity,
+            south: a.south.trafficDensity,
+            east: a.east.trafficDensity,
+            west: a.west.trafficDensity,
+          },
+          maxWaitByAxis: {
+            NORTH_SOUTH: Math.max(a.north.currentWaitTime, a.south.currentWaitTime),
+            EAST_WEST: Math.max(a.east.currentWaitTime, a.west.currentWaitTime),
+          },
+        });
+      });
+
+      const platoonSnapshot = this.platoonTracker.getSnapshot(simSec);
+
+      // Evaluate Stage 5.4 downstream capacity & spillback risk from real Stage 5.1/5.2 telemetry
+      const spillbackInputs = this.links.map((link) => {
+        const destId = link.config.toIntersectionId;
+        const dir = link.config.toArrivalDirection;
+        const telemetry = commSnapshot.latestTelemetryByIntersection[destId];
+        const sig = commSnapshot.latestSignalStatusByIntersection[destId];
+        const opposingQueue =
+          telemetry
+            ? dir === 'north' || dir === 'south'
+              ? telemetry.queuesByDirection.east + telemetry.queuesByDirection.west
+              : telemetry.queuesByDirection.north + telemetry.queuesByDirection.south
+            : null;
+
+        return {
+          linkId: link.config.id,
+          originIntersectionId: link.config.fromIntersectionId,
+          destinationIntersectionId: destId,
+          direction: link.config.fromDepartureDirection,
+          measuredQueueVehicles: telemetry ? telemetry.queuesByDirection[dir] : null,
+          measuredDensityPct: telemetry ? telemetry.densityByDirection[dir] : null,
+          measuredOpposingQueueVehicles: opposingQueue,
+          measuredActivePhase: sig ? sig.currentPhase : null,
+          measuredPhaseCountdownSec: sig ? sig.remainingGreenTimeSec : null,
+          telemetryTimestampSec: telemetry ? telemetry.simulationSecond : null,
+          inTransitRecords: link.adaptiveInTransit,
+          approachingPlatoons: platoonSnapshot.activePlatoons,
+          deliveredVehicleIds: link.deliveredAdaptiveIds,
+        };
+      });
+
+      const spillbackAssessments: Map<string, DownstreamLinkCapacityEstimate> =
+        this.spillbackMonitor.evaluateCorridorLinks({
+          currentSecond: simSec,
+          inputs: spillbackInputs,
+          protectionEnabled: this.enableSpillbackProtection,
+        });
+
+      const evalResult = this.greenWaveCoordinator.evaluateCorridor({
+        currentSecond: simSec,
+        greenWaveEnabled: this.greenWaveEnabled,
+        greenWaveConfig: this.greenWaveConfig,
+        communicationHealthy: commHealthy,
+        activePlatoons: platoonSnapshot.activePlatoons,
+        destinations,
+        spillbackAssessments,
+        enableSpillbackProtection: this.enableSpillbackProtection,
+      });
+
+      if (!this.greenWaveEnabled || !commHealthy) {
+        this.orderedNodeIds.forEach((id) => {
+          const ctrl = this.controllers.get(id);
+          if (ctrl) {
+            ctrl.clearLocalGreenWaveAdvisory(ctrl.simulationEpoch);
+            ctrl.clearLocalSpillbackHold(ctrl.simulationEpoch);
+          }
+        });
+        return;
+      }
+
+      // Apply bounded Stage 5.4 upstream metering holds when downstream links are SATURATED/RECOVERING
+      const originsWithActiveHold = new Set<string>();
+      if (this.enableSpillbackProtection) {
+        this.links.forEach((link) => {
+          const est = spillbackAssessments.get(link.config.id);
+          if (!est) return;
+          const needsHold =
+            (est.capacityStatus === 'SATURATED' || est.capacityStatus === 'RECOVERING') &&
+            !est.circularWaitDetected;
+          if (!needsHold) return;
+
+          const originCtrl = this.controllers.get(link.config.fromIntersectionId);
+          if (!originCtrl || originCtrl.getStrategy() === 'fixed' || originCtrl.intersection.emergencyActive) {
+            return;
+          }
+
+          const hasEmergencyOnLink = platoonSnapshot.activePlatoons.some(
+            (p) => p.linkId === link.config.id && p.hasEmergency
+          );
+          if (hasEmergencyOnLink) {
+            return;
+          }
+
+          const blockedAxis: 'NORTH_SOUTH' | 'EAST_WEST' =
+            link.config.fromDepartureDirection === 'north' || link.config.fromDepartureDirection === 'south'
+              ? 'NORTH_SOUTH'
+              : 'EAST_WEST';
+
+          const holdRes = originCtrl.applyLocalSpillbackHold(
+            {
+              blockedAxis,
+              downstreamIntersectionId: link.config.toIntersectionId,
+              reason: est.decisionReason,
+              expiresAtSimSec: simSec + 2,
+            },
+            originCtrl.simulationEpoch
+          );
+          if (holdRes.applied) {
+            originsWithActiveHold.add(originCtrl.id);
+          }
+        });
+      }
+
+      this.orderedNodeIds.forEach((id) => {
+        if (!originsWithActiveHold.has(id)) {
+          const ctrl = this.controllers.get(id);
+          if (ctrl) {
+            ctrl.clearLocalSpillbackHold(ctrl.simulationEpoch);
+          }
+        }
+      });
+
+      const grantedTargets = new Set<string>(evalResult.grants.map((g) => g.targetIntersectionId));
+      this.orderedNodeIds.forEach((id) => {
+        if (!grantedTargets.has(id)) {
+          const ctrl = this.controllers.get(id);
+          if (ctrl) {
+            ctrl.clearLocalGreenWaveAdvisory(ctrl.simulationEpoch);
+          }
+        }
+      });
+
+      evalResult.grants.forEach((grant) => {
+        const msg = createCorridorMessage({
+          sourceIntersectionId: grant.originIntersectionId,
+          destination: grant.targetIntersectionId,
+          messageType: 'GREEN_WAVE_RECOMMENDATION',
+          simulationSecond: simSec,
+          sequenceNumber: this.nextCommSequence(grant.originIntersectionId),
+          payload: {
+            recommendationId: grant.recommendationId,
+            platoonId: grant.platoonId,
+            originIntersectionId: grant.originIntersectionId,
+            targetIntersectionId: grant.targetIntersectionId,
+            direction: grant.direction,
+            targetPhase: grant.targetPhase,
+            expectedArrivalSecond: grant.expectedArrivalSecond,
+            recommendedGreenStartSec: grant.recommendedGreenStartSec,
+            recommendedGreenEndSec: grant.recommendedGreenEndSec,
+            recommendedGreenDurationSec: grant.recommendedGreenDurationSec,
+            expiresAtSimSec: grant.expiresAtSimSec,
+            confidenceScore: grant.confidenceScore,
+            confidenceLevel: grant.confidenceLevel,
+            explanation: grant.explanation,
+            simulationSecond: simSec,
+          },
+        });
+
+        const pubResult = this.communicationService.publish(msg, simSec);
+        if (!pubResult.accepted || !pubResult.deliveredTo.includes(grant.targetIntersectionId)) {
+          this.greenWaveCoordinator.recordControllerOutcome(
+            grant.recommendationId,
+            false,
+            pubResult.rejectionReason ?? 'Green-wave communication delivery failed'
+          );
+          return;
+        }
+
+        // Verify target inbox received the exact validated frame cleanly
+        const inboxMsgs = this.communicationService.getDeliveredMessages(grant.targetIntersectionId, 30);
+        const deliveredFrame = inboxMsgs.find((m) => m.messageId === msg.messageId);
+        const destCtrl = this.controllers.get(grant.targetIntersectionId);
+
+        if (!deliveredFrame || !destCtrl) {
+          this.greenWaveCoordinator.recordControllerOutcome(
+            grant.recommendationId,
+            false,
+            'Target controller inbox missing validated green-wave frame'
+          );
+          return;
+        }
+
+        const platoonById = new Map(platoonSnapshot.activePlatoons.map((p) => [p.platoonId, p]));
+        const matchingPlatoon = platoonById.get(grant.platoonId);
+        const outcome = destCtrl.applyLocalGreenWaveAdvisory(
+          {
+            recommendationId: grant.recommendationId,
+            platoonId: grant.platoonId,
+            targetPhase: grant.targetPhase,
+            recommendedGreenDurationSec: grant.recommendedGreenDurationSec,
+            recommendedGreenStartSec: grant.recommendedGreenStartSec,
+            recommendedGreenEndSec: grant.recommendedGreenEndSec,
+            expectedArrivalSecond: grant.expectedArrivalSecond,
+            expiresAtSimSec: grant.expiresAtSimSec,
+            confidenceScore: grant.confidenceScore,
+            generatedAtSimSec: grant.generatedAtSimSec,
+            hasEmergency: Boolean(matchingPlatoon?.hasEmergency),
+          },
+          destCtrl.simulationEpoch
+        );
+        this.greenWaveCoordinator.recordControllerOutcome(grant.recommendationId, outcome.applied, outcome.reason);
+      });
+    } catch {
+      // Synchronization error must never interrupt local controller operation
+    }
   }
 
   private dispatchAsyncCorridorPrediction(approachingByDest: Map<string, number>): void {
@@ -966,6 +1471,13 @@ export class CorridorCoordinator {
 
         if (accepted === 1) {
           deliveredIds.add(record.vehicleId);
+          if (mode === 'adaptive' && this.platoonTracker.isTrackedVehicle(record.vehicleId)) {
+            this.platoonVehiclesArrivedTotal += 1;
+            const approachLight = destController.intersection.approaches[record.arrivalDirection].signalLight;
+            if (approachLight === 'GREEN') {
+              this.platoonVehiclesArrivedOnGreen += 1;
+            }
+          }
         } else {
           remaining.push(record);
         }
@@ -1029,7 +1541,63 @@ export class CorridorCoordinator {
 
     this.orderedNodeIds.forEach((id) => {
       this.controllers.get(id)?.reset();
+      this.commSequenceByNode.set(id, 0);
     });
+    this.communicationService.reset();
+    this.platoonTracker.reset();
+    this.greenWaveCoordinator.reset();
+    this.spillbackMonitor.reset();
+    this.platoonVehiclesArrivedTotal = 0;
+    this.platoonVehiclesArrivedOnGreen = 0;
+  }
+
+  public getSpillbackMonitor(): CorridorSpillbackMonitor {
+    return this.spillbackMonitor;
+  }
+
+  public getSpillbackSnapshot(): CorridorSpillbackSnapshot {
+    return this.spillbackMonitor.getSnapshot(this.enableSpillbackProtection);
+  }
+
+  public getGreenWaveCoordinator(): GreenWaveCoordinator {
+    return this.greenWaveCoordinator;
+  }
+
+  public getGreenWaveSyncSummary(): CorridorGreenWaveSyncSummary {
+    const commHealthy = this.communicationService.getHealthSnapshot(this.corridorSecond).metrics.serviceAvailable;
+    const stats = this.greenWaveCoordinator.getStats(this.corridorSecond);
+    return {
+      enabled: this.greenWaveEnabled,
+      simulationSecond: this.corridorSecond,
+      activeRecommendations: stats.activeRecommendations,
+      recentRecommendations: stats.recentRecommendations,
+      totalGenerated: stats.totalGenerated,
+      totalApplied: stats.totalApplied,
+      totalRejected: stats.totalRejected,
+      totalRejectedCongestion: stats.totalRejectedCongestion,
+      totalPendingRecovery: stats.totalPendingRecovery,
+      totalExpired: stats.totalExpired,
+      platoonVehiclesArrivedOnGreen: this.platoonVehiclesArrivedOnGreen,
+      platoonVehiclesArrivedTotal: this.platoonVehiclesArrivedTotal,
+      communicationHealthy: commHealthy,
+      lastSyncSimSec: stats.lastSyncSimSec,
+    };
+  }
+
+  public getCommunicationService(): CorridorMessageTransport {
+    return this.communicationService;
+  }
+
+  public getCommunicationSnapshot(): CorridorCommunicationSnapshot {
+    return this.communicationService.getHealthSnapshot(this.corridorSecond);
+  }
+
+  public getPlatoonTracker(): CorridorPlatoonTracker {
+    return this.platoonTracker;
+  }
+
+  public getPlatoonSnapshot(): CorridorPlatoonSnapshot {
+    return this.platoonTracker.getSnapshot(this.corridorSecond);
   }
 
   public getIntersectionIds(): string[] {
@@ -1239,8 +1807,14 @@ export class CorridorCoordinator {
       });
     });
 
+    const gwStats = this.greenWaveCoordinator.getStats(this.corridorSecond);
+    const localCoordinated = gwStats.activeRecommendations
+      .filter((r) => r.appliedToController)
+      .map((r) => r.targetIntersectionId);
+    const combinedCoordinated = Array.from(new Set([...this.activeCoordinatedNodes, ...localCoordinated]));
+
     const filteredCoordinatedNodes = this.greenWaveEnabled
-      ? this.activeCoordinatedNodes.filter((id) => !this.controllers.get(id)?.intersection.emergencyActive)
+      ? combinedCoordinated.filter((id) => !this.controllers.get(id)?.intersection.emergencyActive)
       : [];
 
     const nodeForecasts: Record<string, CongestionForecast> = {};
@@ -1319,6 +1893,10 @@ export class CorridorCoordinator {
       forecastSummary,
       optimizationStrategy: this.strategy,
       nodeStrategies: this.getCorridorStrategies(),
+      communication: this.getCommunicationSnapshot(),
+      platoonSummary: this.getPlatoonSnapshot(),
+      greenWaveSync: this.getGreenWaveSyncSummary(),
+      spillbackSummary: this.getSpillbackSnapshot(),
     };
   }
 }
