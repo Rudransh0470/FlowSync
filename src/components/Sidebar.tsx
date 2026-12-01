@@ -28,7 +28,7 @@ export const Sidebar: React.FC = () => {
       to: '/map',
       label: 'Corridor Network',
       icon: MapPin,
-      badge: '4 Way',
+      badge: '3 Nodes',
     },
     {
       to: '/comparison',

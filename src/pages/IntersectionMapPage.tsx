@@ -1,109 +1,166 @@
-import React from 'react';
-import { Layers, MapPin, Radio, ShieldCheck, Zap } from 'lucide-react';
+import React, { useState } from 'react';
+import { Eye, EyeOff, Pause, Play, Radio, RotateCcw, Server, StepForward } from 'lucide-react';
+import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalyticsPanel';
+import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
+import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
+import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
 import { IntersectionCanvas } from '../components/intersection/IntersectionCanvas';
 import { useTraffic } from '../context/TrafficContext';
 
 export const IntersectionMapPage: React.FC = () => {
-  const { intersection } = useTraffic();
+  const {
+    corridorState,
+    isRunning,
+    simulationSpeed,
+    backendStatus,
+    useBackendOptimizer,
+    startSimulation,
+    pauseSimulation,
+    stepSimulationOnce,
+    resetSimulation,
+    setSimulationSpeed,
+    checkBackendConnection,
+  } = useTraffic();
+
+  const [showLegacyCanvas, setShowLegacyCanvas] = useState<boolean>(false);
+
+  const isBackendCorridorActive =
+    backendStatus === 'connected' &&
+    useBackendOptimizer &&
+    corridorState.activeOptimizerSource === 'backend';
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-slate-900 border border-slate-800">
+    <div className="rounded-2xl bg-[#F7F7F2] text-[#292E2A] border border-[#EAECE6] p-4 sm:p-6 space-y-6">
+      {/* Header & Authoritative Corridor Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 rounded-2xl bg-white border border-[#EAECE6] shadow-sm">
         <div>
-          <h2 className="text-base font-bold text-white">Urban Corridor Network Map</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Synchronized arterial coordination with deterministic safety interlocks
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-lg font-bold text-[#292E2A] tracking-tight">
+              Urban Corridor Network Map
+            </h1>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EAF3EB] border border-[#CDE3D2] text-[#527C65] text-[11px] font-semibold">
+              <Radio className="w-3 h-3" />
+              <span>3 Live Intersections</span>
+            </span>
+          </div>
+          <p className="text-xs text-[#858D84] mt-0.5">
+            Main Street arterial progression (int-01 → int-02 → int-03) synchronized on a single clock with deterministic handoffs
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-semibold">
-            <Radio className="w-3.5 h-3.5 animate-pulse" />
-            <span>Node 01: Active</span>
-          </span>
+        {/* Synchronized Simulation Controls + Backend Status */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="px-2.5 py-1.5 rounded-lg bg-[#F7F7F2] border border-[#EAECE6] font-mono text-xs font-bold text-[#292E2A]">
+            T+{corridorState.simulationSecond}s
+          </div>
+
+          {isRunning ? (
+            <button
+              onClick={pauseSimulation}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FAF3E8] hover:bg-[#F2DFBE] text-[#8A5F14] border border-[#F2DFBE] text-xs font-semibold transition-colors"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Pause</span>
+            </button>
+          ) : (
+            <button
+              onClick={startSimulation}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#527C65] hover:bg-[#416350] text-white text-xs font-semibold transition-colors"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Start</span>
+            </button>
+          )}
+
+          <button
+            onClick={stepSimulationOnce}
+            disabled={isRunning}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#F7F7F2] disabled:opacity-40 text-[#292E2A] border border-[#EAECE6] text-xs font-medium transition-colors"
+          >
+            <StepForward className="w-3.5 h-3.5" />
+            <span>Step</span>
+          </button>
+
+          <button
+            onClick={resetSimulation}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#FCEEED] hover:text-[#D96A60] hover:border-[#F4C7C3] text-[#292E2A] border border-[#EAECE6] text-xs font-medium transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset</span>
+          </button>
+
+          <div className="flex items-center bg-[#F7F7F2] rounded-lg p-0.5 border border-[#EAECE6] text-xs">
+            {([1, 2, 5] as const).map((spd) => (
+              <button
+                key={spd}
+                onClick={() => setSimulationSpeed(spd)}
+                className={`px-2 py-1 rounded text-[11px] font-bold transition-colors ${
+                  simulationSpeed === spd
+                    ? 'bg-[#527C65] text-white'
+                    : 'text-[#858D84] hover:text-[#292E2A]'
+                }`}
+              >
+                {spd}x
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={() => checkBackendConnection()}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+              isBackendCorridorActive
+                ? 'bg-[#EAF3EB] text-[#527C65] border-[#CDE3D2]'
+                : backendStatus === 'checking'
+                ? 'bg-[#F7F7F2] text-[#858D84] border-[#EAECE6]'
+                : 'bg-[#FAF3E8] text-[#B88322] border-[#F2DFBE]'
+            }`}
+            title="Click to re-probe FastAPI backend"
+          >
+            <Server className="w-3.5 h-3.5" />
+            <span>
+              {isBackendCorridorActive
+                ? 'Backend Corridor Active'
+                : backendStatus === 'checking'
+                ? 'Probing Backend...'
+                : 'Local Fallback Active'}
+            </span>
+          </button>
         </div>
       </div>
 
-      {/* Main Interactive Map Canvas */}
-      <IntersectionCanvas />
+      {/* Live 3-Intersection Corridor Network & Directed Transit Buffers */}
+      <CorridorNetworkView />
 
-      {/* Corridor Intersections Overview Grid */}
-      <div className="space-y-3">
-        <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-          Corridor Intersections Network
-        </h3>
+      {/* Green-Wave Controls & Live Platoon Diagnostics */}
+      <GreenWaveControlPanel />
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* Node 1: Main & Metro (Current Sim) */}
-          <div className="p-4 rounded-xl bg-slate-900 border border-emerald-500/40 space-y-3 relative overflow-hidden">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-emerald-400 uppercase">Primary Node (Simulated)</span>
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            </div>
-            <div className="font-bold text-white text-sm">Main St & Metropolitan Ave</div>
-            <div className="text-xs text-slate-400 space-y-1 font-mono">
-              <div className="flex justify-between">
-                <span>Phase:</span>
-                <span className="text-emerald-400">{intersection.currentPhase}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Queued:</span>
-                <span className="text-white">{intersection.totalVehiclesQueued} vehicles</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Clearance:</span>
-                <span className="text-cyan-400">{intersection.activeClearance ? 'ACTIVE' : 'STEADY'}</span>
-              </div>
-            </div>
+      {/* Safety Interlocks, Emergency Preemption & Spillback Monitoring */}
+      <CorridorSafetyMonitor />
+
+      {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
+      <CorridorAnalyticsPanel />
+
+      {/* Optional Single-Intersection Reference Canvas Toggle */}
+      <div className="p-4 rounded-2xl bg-white border border-[#EAECE6] shadow-sm space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-xs font-bold text-[#292E2A] uppercase tracking-wider">
+              Primary Single-Intersection Detailed Canvas (Phase 1 View)
+            </h3>
+            <p className="text-[11px] text-[#858D84]">
+              Synchronized alongside the corridor engine on the single simulation clock
+            </p>
           </div>
-
-          {/* Node 2: Upstream Corridor (Main & 1st St) */}
-          <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-400 uppercase">Upstream Corridor Node</span>
-              <span className="w-2 h-2 rounded-full bg-slate-600" />
-            </div>
-            <div className="font-bold text-slate-300 text-sm">Main St & 1st Avenue</div>
-            <div className="text-xs text-slate-400 space-y-1 font-mono">
-              <div className="flex justify-between">
-                <span>Coordinated Progression:</span>
-                <span className="text-emerald-400">Green Wave (30 km/h)</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Offset Delay:</span>
-                <span className="text-slate-300">+12s progression</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Link Status:</span>
-                <span className="text-slate-300">Synchronized</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Node 3: Downstream Corridor (Main & 2nd St) */}
-          <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-400 uppercase">Downstream Corridor Node</span>
-              <span className="w-2 h-2 rounded-full bg-slate-600" />
-            </div>
-            <div className="font-bold text-slate-300 text-sm">Main St & 2nd Avenue</div>
-            <div className="text-xs text-slate-400 space-y-1 font-mono">
-              <div className="flex justify-between">
-                <span>Coordinated Progression:</span>
-                <span className="text-emerald-400">Green Wave (30 km/h)</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Offset Delay:</span>
-                <span className="text-slate-300">+24s progression</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Link Status:</span>
-                <span className="text-slate-300">Synchronized</span>
-              </div>
-            </div>
-          </div>
+          <button
+            onClick={() => setShowLegacyCanvas((prev) => !prev)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F7F7F2] hover:bg-[#EAF3EB] border border-[#EAECE6] text-xs font-semibold text-[#292E2A]"
+          >
+            {showLegacyCanvas ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            <span>{showLegacyCanvas ? 'Hide Detail Canvas' : 'Show Detail Canvas'}</span>
+          </button>
         </div>
+
+        {showLegacyCanvas && <IntersectionCanvas />}
       </div>
     </div>
   );

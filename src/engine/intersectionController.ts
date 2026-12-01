@@ -998,4 +998,42 @@ export class IntersectionController {
       'info'
     );
   }
+
+  /**
+   * Requests a manual phase transition strictly through Yellow -> All-Red clearance intervals.
+   * Never switches conflicting greens directly.
+   */
+  public requestPhaseTransition(targetPhase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN'): boolean {
+    if (targetPhase === 'NORTH_SOUTH_GREEN' && this.intersection.currentPhase === 'EAST_WEST_GREEN') {
+      this.intersection.currentPhase = 'EAST_WEST_YELLOW';
+      this.intersection.phaseTimeElapsed = 0;
+      this.intersection.phaseTimeTotal = this.config.yellowTime;
+      this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
+      this.intersection.activeClearance = true;
+    } else if (targetPhase === 'EAST_WEST_GREEN' && this.intersection.currentPhase === 'NORTH_SOUTH_GREEN') {
+      this.intersection.currentPhase = 'NORTH_SOUTH_YELLOW';
+      this.intersection.phaseTimeElapsed = 0;
+      this.intersection.phaseTimeTotal = this.config.yellowTime;
+      this.intersection.targetPhase = 'EAST_WEST_GREEN';
+      this.intersection.activeClearance = true;
+    } else {
+      return false;
+    }
+
+    const lights = getDirectionLights(this.intersection.currentPhase);
+    this.intersection.approaches.north.signalLight = lights.north;
+    this.intersection.approaches.south.signalLight = lights.south;
+    this.intersection.approaches.east.signalLight = lights.east;
+    this.intersection.approaches.west.signalLight = lights.west;
+    this.intersection.countdown = Math.max(0, this.intersection.phaseTimeTotal - this.intersection.phaseTimeElapsed);
+
+    this.logActivity(
+      'PHASE_CHANGE',
+      `Manual Clearance Initiated (${this.intersection.currentPhase})`,
+      `Operator requested transition toward ${targetPhase}. Enforcing mandatory ${this.config.yellowTime}s yellow + ${this.config.allRedTime}s all-red clearance.`,
+      { intersectionId: this.id, phase: this.intersection.currentPhase },
+      'info'
+    );
+    return true;
+  }
 }
