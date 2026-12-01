@@ -4,6 +4,7 @@ import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalytics
 import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
 import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
+import { CorridorPredictionPanel } from '../components/corridor/CorridorPredictionPanel';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
 import { DownstreamCongestionPanel } from '../components/corridor/DownstreamCongestionPanel';
 import { EmergencyTrackingPanel } from '../components/corridor/EmergencyTrackingPanel';
@@ -166,6 +167,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Stage 6.1 Observational Emergency Vehicle Detection & Tracking Panel */}
       <EmergencyTrackingPanel />
+
+      {/* Stage 7.1 Advanced Corridor Multi-Horizon Congestion Prediction */}
+      <CorridorPredictionPanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

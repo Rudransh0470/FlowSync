@@ -1,5 +1,9 @@
 import {
   AIActivityLogEntry,
+  AdvancedCorridorPredictionNodeInput,
+  AdvancedCorridorPredictionRequest,
+  AdvancedCorridorPredictionResponse,
+  AdvancedCorridorPredictionSnapshot,
   BackendEmergencyStatusSnapshot,
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
@@ -58,6 +62,10 @@ import {
 import { CorridorEmergencyTracker } from './emergencyTracker';
 import { CorridorPlatoonTracker } from './platoonTracker';
 import { CorridorSpillbackMonitor } from './spillbackProtection';
+import {
+  computeAdvancedCorridorPrediction,
+  maxSpillbackRisk,
+} from './corridorPrediction';
 import { maxRiskLevel } from './predictionEngine';
 import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
@@ -194,6 +202,14 @@ export class CorridorCoordinator {
   private lastEmergencySyncDispatchSimSec: number = -10;
   private lastAcceptedEmergencySyncSimSec: number = -1;
   private acceptedEmergencySyncRequestIds: Set<string> = new Set();
+  // Stage 7.1 Advanced Corridor Prediction State
+  private advancedPredSequence: number = 0;
+  private activeAdvancedPredToken: number | null = null;
+  private activeAdvancedPredRequestId: string | null = null;
+  private lastAdvancedPredDispatchSimSec: number = -10;
+  private lastAcceptedAdvancedPredSimSec: number = -1;
+  private acceptedAdvancedPredRequestIds: Set<string> = new Set();
+  private latestAdvancedPrediction: AdvancedCorridorPredictionSnapshot | null = null;
   private backendEmergencyStatus: BackendEmergencyStatusSnapshot = {
     syncStatus: 'fallback_local',
     lastSyncSimSec: null,
@@ -601,8 +617,11 @@ export class CorridorCoordinator {
     // 3.75 Stage 5.3 Intelligent Green-Wave Synchronization via Stage 5.1/5.2 telemetry
     this.synchronizeGreenWaveCorridor(t);
 
-    // 4. Batched non-blocking congestion prediction & Stage 6.3 emergency sync (keeps deterministic local authority when offline)
+    // 4. Batched non-blocking congestion prediction, Stage 7.1 corridor prediction & Stage 6.3 emergency sync (advisory only)
     this.dispatchAsyncCorridorPrediction(approachingByDest);
+    const advReq = this.buildAdvancedCorridorPredictionRequest(t, approachingByDest);
+    this.updateLocalAdvancedPrediction(advReq);
+    this.dispatchAsyncAdvancedCorridorPrediction(advReq);
     this.dispatchAsyncBackendEmergencySync();
 
     return this.getCorridorState();
@@ -917,11 +936,11 @@ export class CorridorCoordinator {
     const eligibleVehicles = commHealthy
       ? trackingSnap.activeVehicles
       : trackingSnap.activeVehicles
-          .filter((v) => v.sourceType === 'queue' && v.status === 'detected')
-          .map((v) => ({
-            ...v,
-            intendedNextIntersectionId: null,
-          }));
+        .filter((v) => v.sourceType === 'queue' && v.status === 'detected')
+        .map((v) => ({
+          ...v,
+          intendedNextIntersectionId: null,
+        }));
 
     const intersections = new Map<string, EmergencyIntersectionContext>();
     this.orderedNodeIds.forEach((id) => {
@@ -1574,6 +1593,401 @@ export class CorridorCoordinator {
   }
 
   /**
+   * Stage 7.1 Advanced Corridor Congestion Prediction builder.
+   * Aggregates read-only telemetry from stages 1-6 (rolling history, comm freshness,
+   * platoon transit, green-wave state, downstream spillback, emergency status) without altering signals.
+   */
+  public buildAdvancedCorridorPredictionRequest(
+    simSec: number,
+    approachingByDest: Map<string, number> = new Map()
+  ): AdvancedCorridorPredictionRequest {
+    const commSnapshot = this.communicationService.getHealthSnapshot(simSec);
+    const platoonSnap = this.platoonTracker.getSnapshot(simSec);
+    const spillbackSnap = this.spillbackMonitor.getSnapshot(this.enableSpillbackProtection);
+    const gwStats = this.greenWaveCoordinator.getStats(simSec);
+    const epSnap = this.emergencyPriorityManager.getSnapshot(simSec);
+
+    const activeGwTargets = new Set(
+      gwStats.activeRecommendations.filter((r) => r.appliedToController).map((r) => r.targetIntersectionId)
+    );
+
+    const computeSimpleSlope = (vals: number[]): number => {
+      if (vals.length < 2) return 0;
+      const mx = (vals.length - 1) / 2;
+      const my = vals.reduce((a, b) => a + b, 0) / vals.length;
+      let num = 0;
+      let den = 0;
+      for (let i = 0; i < vals.length; i++) {
+        const dx = i - mx;
+        num += dx * (vals[i] - my);
+        den += dx * dx;
+      }
+      return den > 0 ? num / den : 0;
+    };
+
+    const nodeInputs: AdvancedCorridorPredictionNodeInput[] = [];
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      const history = ctrl.getTelemetryHistory();
+      const approaches = ctrl.intersection.approaches;
+      const maxDensity = Math.max(
+        approaches.north.trafficDensity,
+        approaches.south.trafficDensity,
+        approaches.east.trafficDensity,
+        approaches.west.trafficDensity
+      );
+      const maxWait = Math.max(
+        approaches.north.currentWaitTime,
+        approaches.south.currentWaitTime,
+        approaches.east.currentWaitTime,
+        approaches.west.currentWaitTime
+      );
+      const nsQueued = approaches.north.vehicleCount + approaches.south.vehicleCount;
+      const ewQueued = approaches.east.vehicleCount + approaches.west.vehicleCount;
+      const lastTelemetrySecond = history.length > 0 ? history[history.length - 1].second : null;
+
+      const nodeComm = commSnapshot.metrics.nodeHealth[id];
+      const latestCommTelemetry = commSnapshot.latestTelemetryByIntersection[id];
+      const nodeTelemetryAgeSec = latestCommTelemetry
+        ? Math.max(0, simSec - latestCommTelemetry.simulationSecond)
+        : null;
+      const nodeTelemetryFresh = Boolean(
+        commSnapshot.metrics.serviceAvailable &&
+        latestCommTelemetry &&
+        nodeTelemetryAgeSec !== null &&
+        nodeTelemetryAgeSec <= 5 &&
+        (!nodeComm || nodeComm.status === 'connected')
+      );
+
+      let inboundTransitVehicles = 0;
+      let upstreamQueueSlopePerSec = 0;
+      let upstreamCount = 0;
+      this.links.forEach((link) => {
+        if (link.config.toIntersectionId === id) {
+          inboundTransitVehicles += link.adaptiveInTransit.length;
+          const upCtrl = this.controllers.get(link.config.fromIntersectionId);
+          if (upCtrl) {
+            const upHist = upCtrl.getTelemetryHistory();
+            if (upHist.length >= 2) {
+              upstreamQueueSlopePerSec += computeSimpleSlope(upHist.map((s) => s.totalQueued));
+              upstreamCount += 1;
+            }
+          }
+        }
+      });
+      if (upstreamCount > 1) {
+        upstreamQueueSlopePerSec /= upstreamCount;
+      }
+
+      const inboundPlatoonFromTracker = platoonSnap.activePlatoons
+        .filter(
+          (p) =>
+            p.destinationIntersectionId === id &&
+            (p.status === 'detected' || p.status === 'in_transit' || p.status === 'approaching')
+        )
+        .reduce((sum, p) => sum + Math.max(0, p.estimatedVehicleCount - p.arrivedVehicleCount), 0);
+      const inboundPlatoonVehicles = Math.max(
+        approachingByDest.get(id) ?? 0,
+        inboundPlatoonFromTracker
+      );
+
+      const outgoingEstimates = spillbackSnap.linkEstimates.filter(
+        (est) => est.originIntersectionId === id
+      );
+      const downstreamOccupancyPct = outgoingEstimates.reduce(
+        (mx, est) => Math.max(mx, est.projectedOccupancyPct ?? est.currentOccupancyPct ?? 0),
+        0
+      );
+      let downstreamCapacityStatus: AdvancedCorridorPredictionNodeInput['downstreamCapacityStatus'] =
+        'AVAILABLE';
+      let downstreamSpillbackRisk: AdvancedCorridorPredictionNodeInput['downstreamSpillbackRisk'] =
+        'NONE';
+      const spillRank: Record<string, number> = {
+        NONE: 0,
+        UNKNOWN: 1,
+        ELEVATED: 2,
+        HIGH: 3,
+        CRITICAL: 4,
+      };
+      const capRank: Record<string, number> = {
+        AVAILABLE: 0,
+        CONSTRAINED: 1,
+        RECOVERING: 2,
+        SATURATED: 3,
+        UNAVAILABLE: 4,
+      };
+      outgoingEstimates.forEach((est) => {
+        if ((capRank[est.capacityStatus] ?? 0) > (capRank[downstreamCapacityStatus] ?? 0)) {
+          downstreamCapacityStatus = est.capacityStatus;
+        }
+        if ((spillRank[est.spillbackRisk] ?? 0) > (spillRank[downstreamSpillbackRisk] ?? 0)) {
+          downstreamSpillbackRisk = est.spillbackRisk;
+        }
+      });
+
+      const epAxis = epSnap.activeTargetAxesByIntersection[id];
+      const emergencyActive = Boolean(
+        ctrl.intersection.emergencyActive || (epAxis !== undefined && epAxis !== null)
+      );
+
+      nodeInputs.push({
+        intersectionId: id,
+        simulationSecond: simSec,
+        currentQueue: ctrl.intersection.totalVehiclesQueued,
+        maxDensity,
+        averageWaitTime: ctrl.intersection.averageWaitTimeOverall,
+        maxWaitTime: maxWait,
+        nsQueued,
+        ewQueued,
+        lastTelemetrySecond,
+        commAvailable: commSnapshot.metrics.serviceAvailable,
+        nodeTelemetryFresh,
+        nodeTelemetryAgeSec,
+        inboundPlatoonVehicles,
+        inboundTransitVehicles,
+        upstreamQueueSlopePerSec: Math.round(upstreamQueueSlopePerSec * 1000) / 1000,
+        greenWaveActiveForNode: this.greenWaveEnabled && activeGwTargets.has(id),
+        spillbackHoldActive: ctrl.isSpillbackHoldActive(),
+        downstreamCapacityStatus,
+        downstreamSpillbackRisk,
+        downstreamOccupancyPct,
+        emergencyActive,
+        history,
+      });
+    });
+
+    return {
+      schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+      simulationEpoch: this.corridorEpoch,
+      simulationSecond: simSec,
+      strategyVersion: this.corridorStrategyVersion,
+      requestId: `advpred-e${this.corridorEpoch}-v${this.corridorStrategyVersion}-t${simSec}-s${++this.advancedPredSequence}`,
+      intersections: nodeInputs,
+    };
+  }
+
+  private updateLocalAdvancedPrediction(req: AdvancedCorridorPredictionRequest): void {
+    const localResp = computeAdvancedCorridorPrediction(req);
+    const prev = this.latestAdvancedPrediction;
+    const preserveRecentBackend =
+      Boolean(
+        this.useBackendOptimizer &&
+        prev &&
+        prev.source === 'backend' &&
+        prev.simulationEpoch === this.corridorEpoch &&
+        prev.strategyVersion === this.corridorStrategyVersion &&
+        prev.lastBackendSyncSimSec !== null &&
+        req.simulationSecond - prev.lastBackendSyncSimSec <= 2
+      );
+
+    this.latestAdvancedPrediction = {
+      schemaVersion: localResp.schemaVersion,
+      simulationEpoch: localResp.simulationEpoch,
+      simulationSecond: localResp.simulationSecond,
+      strategyVersion: localResp.strategyVersion,
+      source: preserveRecentBackend && prev ? prev.source : 'local',
+      syncStatus: !this.useBackendOptimizer
+        ? 'fallback_local'
+        : prev?.syncStatus ?? 'fallback_local',
+      lastBackendSyncSimSec: prev?.lastBackendSyncSimSec ?? null,
+      lastAcceptedRequestId: prev?.lastAcceptedRequestId ?? null,
+      staleRejections: prev?.staleRejections ?? 0,
+      duplicateRejections: prev?.duplicateRejections ?? 0,
+      staleNodeIds: localResp.staleNodeIds,
+      missingNodeIds: localResp.missingNodeIds,
+      totalCurrentQueue: localResp.totalCurrentQueue,
+      predictedTotalQueue30s: localResp.predictedTotalQueue30s,
+      predictedTotalQueue60s: localResp.predictedTotalQueue60s,
+      predictedTotalQueue120s: localResp.predictedTotalQueue120s,
+      corridorCongestionLevel: localResp.corridorCongestionLevel,
+      corridorSpillbackRisk: localResp.corridorSpillbackRisk,
+      corridorTrend: localResp.corridorTrend,
+      averageConfidence: localResp.averageConfidence,
+      highestRiskIntersectionId: localResp.highestRiskIntersectionId,
+      nodePredictions: localResp.nodePredictions,
+      lastError: prev?.lastError ?? null,
+    };
+  }
+
+  private dispatchAsyncAdvancedCorridorPrediction(req: AdvancedCorridorPredictionRequest): void {
+    if (!this.useBackendOptimizer) {
+      if (this.latestAdvancedPrediction) {
+        this.latestAdvancedPrediction.syncStatus = 'fallback_local';
+        this.latestAdvancedPrediction.source = 'local';
+      }
+      return;
+    }
+    if (this.corridorSecond - this.lastAdvancedPredDispatchSimSec < 2) return;
+    if (this.activeAdvancedPredToken !== null || backendClient.hasAdvancedPredictionInFlight()) {
+      return;
+    }
+
+    const requestEpoch = req.simulationEpoch;
+    const requestStrategyVersion = req.strategyVersion;
+    const dispatchSimSec = req.simulationSecond;
+    const requestId = req.requestId;
+    const token = ++this.advancedPredSequence;
+
+    this.lastAdvancedPredDispatchSimSec = dispatchSimSec;
+    this.activeAdvancedPredToken = token;
+    this.activeAdvancedPredRequestId = requestId;
+    if (this.latestAdvancedPrediction) {
+      this.latestAdvancedPrediction.syncStatus = 'syncing';
+    }
+
+    backendClient
+      .requestAdvancedCorridorPrediction(req)
+      .then((res) => {
+        if (
+          !this.useBackendOptimizer ||
+          this.corridorEpoch !== requestEpoch ||
+          this.corridorStrategyVersion !== requestStrategyVersion ||
+          this.activeAdvancedPredToken !== token ||
+          this.activeAdvancedPredRequestId !== requestId
+        ) {
+          return;
+        }
+        if (!res) {
+          if (this.latestAdvancedPrediction) {
+            this.latestAdvancedPrediction.syncStatus = backendClient.getAvailable()
+              ? 'fallback_local'
+              : 'offline';
+            this.latestAdvancedPrediction.source = 'local';
+            this.latestAdvancedPrediction.lastError = backendClient.getAvailable()
+              ? 'Backend returned no valid advanced prediction; local forecast active'
+              : 'Backend unreachable; deterministic local prediction active';
+          }
+          return;
+        }
+        this.applyValidatedBackendAdvancedPrediction(
+          res,
+          dispatchSimSec,
+          requestEpoch,
+          requestStrategyVersion,
+          requestId
+        );
+      })
+      .catch(() => {
+        if (
+          this.corridorEpoch === requestEpoch &&
+          this.activeAdvancedPredToken === token &&
+          this.latestAdvancedPrediction
+        ) {
+          this.latestAdvancedPrediction.syncStatus = 'offline';
+          this.latestAdvancedPrediction.source = 'local';
+          this.latestAdvancedPrediction.lastError =
+            'Backend prediction request error; deterministic local prediction active';
+        }
+      })
+      .finally(() => {
+        if (this.activeAdvancedPredToken === token) {
+          this.activeAdvancedPredToken = null;
+          this.activeAdvancedPredRequestId = null;
+        }
+      });
+  }
+
+  /**
+   * Validates Stage 7.1 backend prediction responses strictly against schemaVersion,
+   * simulationEpoch, strategyVersion, requestId, duplicate IDs, and 0..5s staleness bounds.
+   */
+  public applyValidatedBackendAdvancedPrediction(
+    res: AdvancedCorridorPredictionResponse,
+    dispatchSimSec: number,
+    expectedEpoch: number = this.corridorEpoch,
+    expectedStrategyVersion: number = this.corridorStrategyVersion,
+    expectedRequestId?: string
+  ): boolean {
+    if (!res || typeof res !== 'object') return false;
+
+    const bumpStale = () => {
+      if (this.latestAdvancedPrediction) {
+        this.latestAdvancedPrediction.staleRejections += 1;
+      }
+    };
+
+    if (res.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
+      bumpStale();
+      return false;
+    }
+    if (res.simulationEpoch !== this.corridorEpoch || res.simulationEpoch !== expectedEpoch) {
+      bumpStale();
+      return false;
+    }
+    if (
+      res.strategyVersion !== this.corridorStrategyVersion ||
+      res.strategyVersion !== expectedStrategyVersion
+    ) {
+      bumpStale();
+      return false;
+    }
+    if (expectedRequestId && res.requestId !== expectedRequestId) {
+      bumpStale();
+      return false;
+    }
+    if (this.acceptedAdvancedPredRequestIds.has(res.requestId)) {
+      if (this.latestAdvancedPrediction) {
+        this.latestAdvancedPrediction.duplicateRejections += 1;
+      }
+      return false;
+    }
+
+    const age = this.corridorSecond - dispatchSimSec;
+    if (
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age > 5 ||
+      res.simulationSecond < this.lastAcceptedAdvancedPredSimSec ||
+      res.simulationSecond > this.corridorSecond
+    ) {
+      bumpStale();
+      return false;
+    }
+
+    this.acceptedAdvancedPredRequestIds.add(res.requestId);
+    if (this.acceptedAdvancedPredRequestIds.size > 100) {
+      const oldest = this.acceptedAdvancedPredRequestIds.values().next().value;
+      if (oldest !== undefined) this.acceptedAdvancedPredRequestIds.delete(oldest);
+    }
+
+    this.lastAcceptedAdvancedPredSimSec = Math.max(
+      this.lastAcceptedAdvancedPredSimSec,
+      res.simulationSecond
+    );
+
+    const prevStale = this.latestAdvancedPrediction?.staleRejections ?? 0;
+    const prevDup = this.latestAdvancedPrediction?.duplicateRejections ?? 0;
+
+    this.latestAdvancedPrediction = {
+      schemaVersion: res.schemaVersion,
+      simulationEpoch: res.simulationEpoch,
+      simulationSecond: res.simulationSecond,
+      strategyVersion: res.strategyVersion,
+      source: 'backend',
+      syncStatus: 'synced',
+      lastBackendSyncSimSec: res.simulationSecond,
+      lastAcceptedRequestId: res.requestId,
+      staleRejections: prevStale,
+      duplicateRejections: prevDup,
+      staleNodeIds: [...res.staleNodeIds],
+      missingNodeIds: [...res.missingNodeIds],
+      totalCurrentQueue: res.totalCurrentQueue,
+      predictedTotalQueue30s: res.predictedTotalQueue30s,
+      predictedTotalQueue60s: res.predictedTotalQueue60s,
+      predictedTotalQueue120s: res.predictedTotalQueue120s,
+      corridorCongestionLevel: res.corridorCongestionLevel,
+      corridorSpillbackRisk: res.corridorSpillbackRisk,
+      corridorTrend: res.corridorTrend,
+      averageConfidence: res.averageConfidence,
+      highestRiskIntersectionId: res.highestRiskIntersectionId,
+      nodePredictions: { ...res.nodePredictions },
+      lastError: null,
+    };
+    return true;
+  }
+
+  /**
    * Assembles one batched telemetry payload for all corridor intersections and dispatches
    * asynchronously to POST /api/corridor/optimize. Enforces throttling (>= 2s),
    * request token isolation, per-node epoch & strategyVersion checks, and 0..6s staleness bounds.
@@ -1633,10 +2047,10 @@ export class CorridorCoordinator {
         strategy: nodeStrategy,
         ...(nodeStrategy === 'predictive'
           ? {
-              forecast: ctrl.getForecast(),
-              nsAxisSlopePerSec: slopes?.nsAxisSlopePerSec,
-              ewAxisSlopePerSec: slopes?.ewAxisSlopePerSec,
-            }
+            forecast: ctrl.getForecast(),
+            nsAxisSlopePerSec: slopes?.nsAxisSlopePerSec,
+            ewAxisSlopePerSec: slopes?.ewAxisSlopePerSec,
+          }
           : {}),
       });
     });
@@ -1749,9 +2163,9 @@ export class CorridorCoordinator {
           ) {
             const gwApplied = Boolean(
               this.greenWaveEnabled &&
-                ctrl.getStrategy() !== 'fixed' &&
-                !ctrl.intersection.emergencyActive &&
-                nodeDecision.greenWaveApplied
+              ctrl.getStrategy() !== 'fixed' &&
+              !ctrl.intersection.emergencyActive &&
+              nodeDecision.greenWaveApplied
             );
 
             const decision: OptimizationDecision = {
@@ -1785,8 +2199,8 @@ export class CorridorCoordinator {
                       : 'west'
                     : ctrl.intersection.approaches.north.currentWaitTime >=
                       ctrl.intersection.approaches.south.currentWaitTime
-                    ? 'north'
-                    : 'south'
+                      ? 'north'
+                      : 'south'
                   : null,
               },
               ...(nodeDecision.predictiveContext ? { predictiveContext: nodeDecision.predictiveContext } : {}),
@@ -2042,6 +2456,12 @@ export class CorridorCoordinator {
     this.lastEmergencySyncDispatchSimSec = -10;
     this.lastAcceptedEmergencySyncSimSec = -1;
     this.acceptedEmergencySyncRequestIds.clear();
+    this.activeAdvancedPredToken = null;
+    this.activeAdvancedPredRequestId = null;
+    this.lastAdvancedPredDispatchSimSec = -10;
+    this.lastAcceptedAdvancedPredSimSec = -1;
+    this.acceptedAdvancedPredRequestIds.clear();
+    this.latestAdvancedPrediction = null;
     this.backendEmergencyStatus = {
       syncStatus: 'fallback_local',
       lastSyncSimSec: null,
@@ -2063,6 +2483,7 @@ export class CorridorCoordinator {
 
     backendClient.invalidateCorridorOptimizationRequest();
     void backendClient.resetEmergencyBackend(this.corridorEpoch);
+    void backendClient.resetAdvancedPredictionBackend(this.corridorEpoch);
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -2118,6 +2539,20 @@ export class CorridorCoordinator {
 
   public getSpillbackSnapshot(): CorridorSpillbackSnapshot {
     return this.spillbackMonitor.getSnapshot(this.enableSpillbackProtection);
+  }
+
+  public getAdvancedPredictionSnapshot(): AdvancedCorridorPredictionSnapshot {
+    if (!this.latestAdvancedPrediction) {
+      const req = this.buildAdvancedCorridorPredictionRequest(this.corridorSecond);
+      this.updateLocalAdvancedPrediction(req);
+    }
+    const snap = this.latestAdvancedPrediction!;
+    return {
+      ...snap,
+      staleNodeIds: [...snap.staleNodeIds],
+      missingNodeIds: [...snap.missingNodeIds],
+      nodePredictions: { ...snap.nodePredictions },
+    };
   }
 
   public getGreenWaveCoordinator(): GreenWaveCoordinator {
@@ -2192,8 +2627,15 @@ export class CorridorCoordinator {
       this.activeEmergencySyncToken = null;
       this.activeEmergencySyncRequestId = null;
       this.backendEmergencyStatus.syncStatus = 'fallback_local';
+      this.activeAdvancedPredToken = null;
+      this.activeAdvancedPredRequestId = null;
+      if (this.latestAdvancedPrediction) {
+        this.latestAdvancedPrediction.syncStatus = 'fallback_local';
+        this.latestAdvancedPrediction.source = 'local';
+      }
       backendClient.invalidateCorridorOptimizationRequest();
       backendClient.invalidateEmergencyRequests();
+      backendClient.invalidateAdvancedPredictionRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -2233,9 +2675,13 @@ export class CorridorCoordinator {
     this.activeEmergencySyncToken = null;
     this.activeEmergencySyncRequestId = null;
     this.lastEmergencySyncDispatchSimSec = -10;
+    this.activeAdvancedPredToken = null;
+    this.activeAdvancedPredRequestId = null;
+    this.lastAdvancedPredDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
     backendClient.invalidateCorridorOptimizationRequest();
     backendClient.invalidateEmergencyRequests();
+    backendClient.invalidateAdvancedPredictionRequests();
 
     this.orderedNodeIds.forEach((id) => {
       this.controllers.get(id)?.setStrategy(nextStrategy);
@@ -2264,8 +2710,12 @@ export class CorridorCoordinator {
     this.activeEmergencySyncToken = null;
     this.activeEmergencySyncRequestId = null;
     this.lastEmergencySyncDispatchSimSec = -10;
+    this.activeAdvancedPredToken = null;
+    this.activeAdvancedPredRequestId = null;
+    this.lastAdvancedPredDispatchSimSec = -10;
     backendClient.invalidateCorridorOptimizationRequest();
     backendClient.invalidateEmergencyRequests();
+    backendClient.invalidateAdvancedPredictionRequests();
     return true;
   }
 
@@ -2427,17 +2877,17 @@ export class CorridorCoordinator {
     const forecastSummary: CorridorForecastSummary | null =
       forecastCount > 0
         ? {
-            simulationSecond: this.corridorSecond,
-            source: hasBackendForecast ? 'backend' : 'local',
-            totalCurrentQueue: totalCurrentQueueForecast,
-            predictedTotalQueue30s: total30s,
-            predictedTotalQueue60s: total60s,
-            predictedTotalQueue120s: total120s,
-            corridorRiskLevel: maxRiskLevel(riskLevels),
-            averageConfidence: Math.round((confidenceSum / forecastCount) * 100) / 100,
-            highestRiskIntersectionId,
-            nodeForecasts,
-          }
+          simulationSecond: this.corridorSecond,
+          source: hasBackendForecast ? 'backend' : 'local',
+          totalCurrentQueue: totalCurrentQueueForecast,
+          predictedTotalQueue30s: total30s,
+          predictedTotalQueue60s: total60s,
+          predictedTotalQueue120s: total120s,
+          corridorRiskLevel: maxRiskLevel(riskLevels),
+          averageConfidence: Math.round((confidenceSum / forecastCount) * 100) / 100,
+          highestRiskIntersectionId,
+          nodeForecasts,
+        }
         : null;
 
     return {
@@ -2466,6 +2916,7 @@ export class CorridorCoordinator {
       averageWaitTimeOverall: totalVehiclesServed > 0 ? Math.round(weightedWaitSum / totalVehiclesServed) : 0,
       corridorDiagnostics: [...this.corridorDiagnostics],
       forecastSummary,
+      advancedPrediction: this.getAdvancedPredictionSnapshot(),
       optimizationStrategy: this.strategy,
       nodeStrategies: this.getCorridorStrategies(),
       communication: this.getCommunicationSnapshot(),

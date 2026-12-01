@@ -1,4 +1,6 @@
 import {
+  AdvancedCorridorPredictionRequest,
+  AdvancedCorridorPredictionResponse,
   BackendEmergencyPriorityAdvisory,
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
@@ -92,6 +94,8 @@ class BackendClient {
   private activeCorridorOptAbort: AbortController | null = null;
   private activeEmergencySyncToken: number | null = null;
   private activeEmergencySyncAbort: AbortController | null = null;
+  private activeAdvancedPredToken: number | null = null;
+  private activeAdvancedPredAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
 
@@ -176,6 +180,19 @@ class BackendClient {
 
   hasEmergencySyncInFlight(): boolean {
     return this.activeEmergencySyncToken !== null;
+  }
+
+  invalidateAdvancedPredictionRequests(): void {
+    const prev = this.activeAdvancedPredAbort;
+    this.activeAdvancedPredToken = null;
+    this.activeAdvancedPredAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  hasAdvancedPredictionInFlight(): boolean {
+    return this.activeAdvancedPredToken !== null;
   }
 
   /**
@@ -783,6 +800,120 @@ class BackendClient {
       const controller = new AbortController();
       await this.fetchWithTimeoutOrAbort(
         `${this.baseUrl}/api/emergency/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
+        { method: 'POST', headers: { Accept: 'application/json' } },
+        1000,
+        controller
+      );
+    } catch {
+      // Backend reset failure never affects local simulation
+    }
+  }
+
+  /**
+   * Stage 7.1 Advanced Corridor Congestion Prediction API client.
+   * Token-guarded against stale epochs, strategy versions, and request races;
+   * advisory only and automatically bypassed via deterministic local fallback when offline.
+   */
+  async requestAdvancedCorridorPrediction(
+    req: AdvancedCorridorPredictionRequest
+  ): Promise<AdvancedCorridorPredictionResponse | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.activeAdvancedPredToken !== null) {
+      return null;
+    }
+
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeAdvancedPredToken = token;
+    this.activeAdvancedPredAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/corridor/predict/advanced`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(req),
+        },
+        1500,
+        controller
+      );
+
+      if (this.activeAdvancedPredToken !== token) {
+        return null;
+      }
+      if (!res.ok) {
+        if (res.status >= 500) {
+          this.isAvailable = false;
+          this.lastChecked = Date.now();
+        }
+        return null;
+      }
+
+      const data = await res.json();
+      if (this.activeAdvancedPredToken !== token) {
+        return null;
+      }
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION ||
+        data.simulationEpoch !== req.simulationEpoch ||
+        data.strategyVersion !== req.strategyVersion ||
+        data.requestId !== req.requestId ||
+        typeof data.simulationSecond !== 'number' ||
+        data.simulationSecond > req.simulationSecond ||
+        !data.nodePredictions ||
+        typeof data.nodePredictions !== 'object'
+      ) {
+        return null;
+      }
+
+      const normalizedNodes: AdvancedCorridorPredictionResponse['nodePredictions'] = {};
+      for (const [nodeId, raw] of Object.entries<any>(data.nodePredictions)) {
+        if (raw?.horizons?.['30'] && raw?.horizons?.['60'] && raw?.horizons?.['120']) {
+          normalizedNodes[nodeId] = {
+            ...raw,
+            source: 'backend',
+            horizons: {
+              30: raw.horizons['30'],
+              60: raw.horizons['60'],
+              120: raw.horizons['120'],
+            },
+          };
+        }
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...(data as AdvancedCorridorPredictionResponse),
+        source: 'backend',
+        nodePredictions: normalizedNodes,
+      };
+    } catch {
+      if (this.activeAdvancedPredToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
+      return null;
+    } finally {
+      if (this.activeAdvancedPredToken === token) {
+        this.activeAdvancedPredToken = null;
+        this.activeAdvancedPredAbort = null;
+      }
+    }
+  }
+
+  async resetAdvancedPredictionBackend(simulationEpoch: number = 0): Promise<void> {
+    this.invalidateAdvancedPredictionRequests();
+    if (!this.isAvailable) return;
+    try {
+      const controller = new AbortController();
+      await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/corridor/predict/advanced/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
         { method: 'POST', headers: { Accept: 'application/json' } },
         1000,
         controller

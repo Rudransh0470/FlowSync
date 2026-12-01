@@ -732,6 +732,10 @@ export class IntersectionController {
     this.activeUpstreamSpillbackHold = null;
   }
 
+  public isSpillbackHoldActive(): boolean {
+    return this.activeUpstreamSpillbackHold !== null;
+  }
+
   /**
    * Stage 6.2 Controlled Corridor Emergency Preemption.
    * Overrides ordinary green-wave and spillback holds while remaining strictly subject

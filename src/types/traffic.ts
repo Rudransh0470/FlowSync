@@ -353,6 +353,7 @@ export interface CorridorState {
   averageWaitTimeOverall: number;
   corridorDiagnostics?: AIActivityLogEntry[];
   forecastSummary?: CorridorForecastSummary | null;
+  advancedPrediction?: AdvancedCorridorPredictionSnapshot | null;
   optimizationStrategy?: OptimizationStrategy;
   nodeStrategies?: Record<string, OptimizationStrategy>;
   communication?: CorridorCommunicationSnapshot | null;
@@ -1029,4 +1030,139 @@ export interface OperatorEmergencyDispatchResult {
   reason: string;
   vehicleId?: string;
   requestId?: string;
+}
+
+// Stage 7.1: Advanced Corridor Congestion Prediction Contracts
+
+export type CorridorCongestionTrend = 'increasing' | 'stable' | 'decreasing';
+
+export type TelemetryFreshnessStatus = 'fresh' | 'stale' | 'missing';
+
+export interface AdvancedCorridorHorizonForecast {
+  horizonSec: 30 | 60 | 120;
+  predictedQueueLength: number;
+  queueChangeFromCurrent: number;
+  predictedDensityPct: number;
+  predictedCongestionLevel: ForecastRiskLevel;
+  estimatedVehicleDemand: number;
+  estimatedDischargeCapacity: number;
+  predictedSpillbackRisk: SpillbackRiskLevel;
+  predictedWaitTimeSec: number;
+}
+
+export interface AdvancedIntersectionPrediction {
+  intersectionId: string;
+  generatedAtSimSec: number;
+  source: 'local' | 'backend';
+  telemetryStatus: TelemetryFreshnessStatus;
+  telemetryAgeSec: number | null;
+  windowSamples: number;
+  currentQueueLength: number;
+  currentDensityPct: number;
+  currentAverageWaitSec: number;
+  estimatedDemandPerMin: number;
+  estimatedDischargeCapacityPerMin: number;
+  congestionTrend: CorridorCongestionTrend;
+  predictedCongestionLevel: ForecastRiskLevel;
+  predictedSpillbackRisk: SpillbackRiskLevel;
+  predictedWaitTimeSec: number;
+  confidence: number; // 0.15 to 0.95
+  inboundPlatoonVehicles: number;
+  downstreamOccupancyPct: number;
+  greenWaveBoostActive: boolean;
+  spillbackThrottleActive: boolean;
+  emergencyPreemptionActive: boolean;
+  horizons: {
+    30: AdvancedCorridorHorizonForecast;
+    60: AdvancedCorridorHorizonForecast;
+    120: AdvancedCorridorHorizonForecast;
+  };
+  factors: PredictionFactor[];
+  summary: string;
+}
+
+export interface AdvancedCorridorPredictionNodeInput {
+  intersectionId: string;
+  simulationSecond: number;
+  currentQueue: number;
+  maxDensity: number;
+  averageWaitTime: number;
+  maxWaitTime: number;
+  nsQueued: number;
+  ewQueued: number;
+  lastTelemetrySecond: number | null;
+  commAvailable: boolean;
+  nodeTelemetryFresh: boolean;
+  nodeTelemetryAgeSec: number | null;
+  inboundPlatoonVehicles: number;
+  inboundTransitVehicles: number;
+  upstreamQueueSlopePerSec: number;
+  greenWaveActiveForNode: boolean;
+  spillbackHoldActive: boolean;
+  downstreamCapacityStatus: DownstreamCapacityStatus;
+  downstreamSpillbackRisk: SpillbackRiskLevel;
+  downstreamOccupancyPct: number;
+  emergencyActive: boolean;
+  history: TrafficTelemetrySample[];
+}
+
+export interface AdvancedCorridorPredictionRequest {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  intersections: AdvancedCorridorPredictionNodeInput[];
+}
+
+export interface AdvancedCorridorPredictionResponse {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  authoritativeAuthority: 'advisory_only';
+  source: 'local' | 'backend';
+  algorithm: string;
+  staleNodeIds: string[];
+  missingNodeIds: string[];
+  rejectedReasons: string[];
+  totalCurrentQueue: number;
+  predictedTotalQueue30s: number;
+  predictedTotalQueue60s: number;
+  predictedTotalQueue120s: number;
+  corridorCongestionLevel: ForecastRiskLevel;
+  corridorSpillbackRisk: SpillbackRiskLevel;
+  corridorTrend: CorridorCongestionTrend;
+  averageConfidence: number;
+  highestRiskIntersectionId: string | null;
+  nodePredictions: Record<string, AdvancedIntersectionPrediction>;
+}
+
+export type AdvancedPredictionSyncStatus = 'synced' | 'syncing' | 'offline' | 'fallback_local';
+
+export interface AdvancedCorridorPredictionSnapshot {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  source: 'local' | 'backend';
+  syncStatus: AdvancedPredictionSyncStatus;
+  lastBackendSyncSimSec: number | null;
+  lastAcceptedRequestId: string | null;
+  staleRejections: number;
+  duplicateRejections: number;
+  staleNodeIds: string[];
+  missingNodeIds: string[];
+  totalCurrentQueue: number;
+  predictedTotalQueue30s: number;
+  predictedTotalQueue60s: number;
+  predictedTotalQueue120s: number;
+  corridorCongestionLevel: ForecastRiskLevel;
+  corridorSpillbackRisk: SpillbackRiskLevel;
+  corridorTrend: CorridorCongestionTrend;
+  averageConfidence: number;
+  highestRiskIntersectionId: string | null;
+  nodePredictions: Record<string, AdvancedIntersectionPrediction>;
+  lastError: string | null;
 }

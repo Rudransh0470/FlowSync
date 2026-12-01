@@ -32,6 +32,11 @@ try:
         EmergencyTelemetryEnvelope,
         OperatorEmergencyRequestPayload,
     )
+    from services.corridor_prediction import (
+        DEFAULT_CORRIDOR_PREDICTOR,
+        AdvancedCorridorPredictionRequestModel,
+        AdvancedCorridorPredictionResponseModel,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -59,6 +64,11 @@ except ImportError:
         EmergencySyncRequest,
         EmergencyTelemetryEnvelope,
         OperatorEmergencyRequestPayload,
+    )
+    from backend.services.corridor_prediction import (
+        DEFAULT_CORRIDOR_PREDICTOR,
+        AdvancedCorridorPredictionRequestModel,
+        AdvancedCorridorPredictionResponseModel,
     )
 
 app = FastAPI(
@@ -739,6 +749,38 @@ def predict_corridor_congestion(req: CorridorPredictionRequestPayload):
     Batched multi-intersection predictive congestion forecast endpoint.
     """
     return compute_corridor_forecasts(req)
+
+
+# Stage 7.1: Advanced Corridor Congestion Prediction Endpoints
+
+@app.post("/api/corridor/predict/advanced", response_model=AdvancedCorridorPredictionResponseModel)
+def predict_advanced_corridor_congestion(req: AdvancedCorridorPredictionRequestModel):
+    """
+    Deterministic Stage 7.1 advanced corridor prediction integrating rolling telemetry,
+    platoons, green-wave progression, spillback resistance, and emergency status.
+    Advisory only; never alters signal control state.
+    """
+    try:
+        return DEFAULT_CORRIDOR_PREDICTOR.evaluate(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/api/corridor/predict/advanced/status")
+def get_advanced_corridor_prediction_status():
+    """
+    Returns bounded prediction history & validation status for Stage 7.1 corridor prediction.
+    """
+    return DEFAULT_CORRIDOR_PREDICTOR.get_status_snapshot()
+
+
+@app.post("/api/corridor/predict/advanced/reset")
+def reset_advanced_corridor_prediction(simulationEpoch: int = 0):
+    """
+    Resets bounded Stage 7.1 corridor predictor state cleanly on simulation epoch resets.
+    """
+    DEFAULT_CORRIDOR_PREDICTOR.reset(epoch=simulationEpoch)
+    return DEFAULT_CORRIDOR_PREDICTOR.get_status_snapshot()
 
 
 # Stage 6.3: Versioned Backend Emergency Telemetry, Priority Sync & Operator Validation Endpoints
