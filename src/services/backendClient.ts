@@ -1,3 +1,9 @@
+import {
+  CorridorOptimizationRequest,
+  CorridorOptimizationResponse,
+  IntersectionOptimizationDecision,
+} from '../types/traffic';
+
 export interface BackendHealthResponse {
   status: 'healthy' | 'degraded';
   version: string;
@@ -35,7 +41,10 @@ class BackendClient {
   private baseUrl: string = 'http://127.0.0.1:8000';
   private isAvailable: boolean = false;
   private lastChecked: number = 0;
+
+  // Separate in-flight locks prevent single-intersection and batched corridor dispatches from blocking one another
   private isRequestInFlight: boolean = false;
+  private isCorridorRequestInFlight: boolean = false;
 
   /**
    * Probes FastAPI health endpoint with a short timeout.
@@ -70,8 +79,12 @@ class BackendClient {
     return this.isRequestInFlight;
   }
 
+  hasCorridorRequestInFlight(): boolean {
+    return this.isCorridorRequestInFlight;
+  }
+
   /**
-   * Asynchronously requests an optimization decision from the FastAPI backend.
+   * Asynchronously requests a single-intersection optimization decision from the FastAPI backend.
    * Employs timeout aborts and strict payload validation.
    * Returns null if backend is offline or response is invalid, allowing seamless local fallback.
    */
@@ -114,6 +127,7 @@ class BackendClient {
 
       if (!res.ok) {
         this.isAvailable = false;
+        this.lastChecked = Date.now();
         return null;
       }
 
@@ -132,12 +146,128 @@ class BackendClient {
 
       return null;
     } catch {
-      // Backend temporarily unavailable or network timed out
       this.isAvailable = false;
       this.lastChecked = Date.now();
       return null;
     } finally {
       this.isRequestInFlight = false;
+    }
+  }
+
+  private isValidIntersectionDecision(entry: unknown): entry is IntersectionOptimizationDecision {
+    if (!entry || typeof entry !== 'object') return false;
+    const d = entry as Partial<IntersectionOptimizationDecision>;
+    return (
+      typeof d.intersectionId === 'string' &&
+      d.intersectionId.length > 0 &&
+      (d.selectedPhase === 'NORTH_SOUTH' || d.selectedPhase === 'EAST_WEST') &&
+      typeof d.recommendedGreenDuration === 'number' &&
+      d.recommendedGreenDuration > 0 &&
+      typeof d.reason === 'string' &&
+      typeof d.metrics?.nsScore === 'number' &&
+      typeof d.metrics?.ewScore === 'number'
+    );
+  }
+
+  /**
+   * Asynchronously sends one batched optimization request for the multi-intersection corridor.
+   * Uses a dedicated corridor in-flight lock so intersections never compete for individual locks.
+   * Preserves graceful null fallback on timeout, HTTP error, or disconnect.
+   */
+  async requestCorridorOptimization(req: CorridorOptimizationRequest): Promise<CorridorOptimizationResponse | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+
+    if (this.isCorridorRequestInFlight) {
+      return null;
+    }
+
+    this.isCorridorRequestInFlight = true;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+
+      const sanitizedPayload: CorridorOptimizationRequest = {
+        simulationSecond: Math.max(0, Math.round(req.simulationSecond)),
+        greenWaveEnabled: Boolean(req.greenWaveEnabled),
+        corridorOrder: [...req.corridorOrder],
+        links: req.links.map((link) => ({
+          ...link,
+          adaptiveInTransit: Math.max(0, link.adaptiveInTransit),
+          fixedInTransit: Math.max(0, link.fixedInTransit),
+          travelTimeSec: Math.max(1, link.travelTimeSec),
+          downstreamDensity: Math.max(0, Math.min(100, link.downstreamDensity)),
+          arrivingSoonCount: Math.max(0, link.arrivingSoonCount),
+        })),
+        intersections: req.intersections.map((node) => ({
+          ...node,
+          nsVehicles: Math.max(0, node.nsVehicles),
+          ewVehicles: Math.max(0, node.ewVehicles),
+          nsDensity: Math.max(0, Math.min(100, node.nsDensity)),
+          ewDensity: Math.max(0, Math.min(100, node.ewDensity)),
+          nsMaxWaitTime: Math.max(0, node.nsMaxWaitTime),
+          ewMaxWaitTime: Math.max(0, node.ewMaxWaitTime),
+          phaseTimeElapsed: Math.max(0, node.phaseTimeElapsed),
+          minGreen: Math.max(1, node.minGreen),
+          maxGreen: Math.max(1, node.maxGreen),
+          starvationThreshold: Math.max(1, node.starvationThreshold),
+        })),
+      };
+
+      const res = await fetch(`${this.baseUrl}/api/corridor/optimize`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(sanitizedPayload),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+        return null;
+      }
+
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || typeof data.simulationSecond !== 'number' || !data.decisions || typeof data.decisions !== 'object') {
+        return null;
+      }
+
+      // Filter and validate individual node decisions; missing nodes will fall back locally in CorridorCoordinator
+      const validatedDecisions: Record<string, IntersectionOptimizationDecision> = {};
+      for (const [nodeId, rawDecision] of Object.entries(data.decisions)) {
+        if (this.isValidIntersectionDecision(rawDecision) && rawDecision.intersectionId === nodeId) {
+          validatedDecisions[nodeId] = rawDecision;
+        }
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+
+      return {
+        simulationSecond: data.simulationSecond,
+        algorithm: typeof data.algorithm === 'string' ? data.algorithm : 'Deterministic Batched Heuristic',
+        corridorMetrics: {
+          targetProgressionOffsetSec: data.corridorMetrics?.targetProgressionOffsetSec ?? 12,
+          greenWaveActive: Boolean(data.corridorMetrics?.greenWaveActive),
+          coordinatedNodes: Array.isArray(data.corridorMetrics?.coordinatedNodes) ? data.corridorMetrics.coordinatedNodes : [],
+          bottleneckIntersectionId: data.corridorMetrics?.bottleneckIntersectionId ?? null,
+          totalInTransitAdaptive: data.corridorMetrics?.totalInTransitAdaptive,
+          totalInTransitFixed: data.corridorMetrics?.totalInTransitFixed,
+        },
+        decisions: validatedDecisions,
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    } finally {
+      this.isCorridorRequestInFlight = false;
     }
   }
 }

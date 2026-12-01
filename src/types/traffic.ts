@@ -58,6 +58,7 @@ export interface SimulationConfig {
 
 export interface OptimizationDecision {
   id: string;
+  intersectionId?: string;
   timestamp: string;
   selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
   targetState: SignalState;
@@ -83,6 +84,7 @@ export interface OptimizationDecision {
 
 export interface AIActivityLogEntry {
   id: string;
+  intersectionId?: string;
   timestamp: string;
   eventType:
     | 'PHASE_CHANGE'
@@ -94,11 +96,13 @@ export interface AIActivityLogEntry {
   title: string;
   description: string;
   metadata?: {
+    intersectionId?: string;
     phase?: SignalState;
     duration?: number;
     direction?: Direction;
     metrics?: Record<string, number | string>;
     reason?: string;
+    source?: 'local' | 'backend';
   };
   severity: 'info' | 'success' | 'warning' | 'alert';
 }
@@ -129,6 +133,7 @@ export interface DualComparisonState {
 
 export interface Vehicle {
   id: string;
+  intersectionId?: string;
   direction: Direction;
   entryTime: number;
   position: number; // 0 to 100 (100 = intersection stop line)
@@ -136,4 +141,166 @@ export interface Vehicle {
   hasDeparted: boolean;
   type: 'car' | 'bus' | 'truck' | 'emergency';
   color: string;
+}
+
+export interface InternalVehicleRecord {
+  id: string;
+  direction: Direction;
+  entrySecond: number;
+  type: 'car' | 'bus' | 'truck' | 'emergency';
+  originIntersectionId?: string;
+  corridorEntrySecond?: number;
+}
+
+export type InteriorDemandMode = 'full_local' | 'attenuated_corridor' | 'cross_street_only';
+
+export interface CorridorDemandPolicy {
+  interiorDemandMode: InteriorDemandMode;
+  interiorCorridorScale: number; // 1.0 = full_local (default), 0.35 = attenuated, 0 = cross-street only
+}
+
+export interface ModeFlowCounters {
+  localGenerated: number;
+  transferredIn: number;
+  transferredOut: number;
+  corridorExited: number;
+}
+
+export interface TrafficFlowBreakdown {
+  adaptive: ModeFlowCounters;
+  fixed: ModeFlowCounters;
+}
+
+export interface IntersectionControllerState {
+  id: string;
+  name: string;
+  intersection: IntersectionData;
+  simulationSecond: number;
+  simulationEpoch: number;
+  useBackendOptimizer: boolean;
+  activeOptimizerSource: 'local' | 'backend';
+  comparisonData: DualComparisonState;
+  optimizationHistory: OptimizationDecision[];
+  activityLogs: AIActivityLogEntry[];
+  trafficBreakdown?: TrafficFlowBreakdown;
+}
+
+export interface CorridorTransitRecord {
+  vehicle: InternalVehicleRecord;
+  vehicleId: string;
+  originIntersectionId: string;
+  destinationIntersectionId: string;
+  departureDirection: Direction;
+  arrivalDirection: Direction;
+  entrySecond: number;
+  expectedArrivalSecond: number;
+  isEmergency: boolean;
+  mode: 'adaptive' | 'fixed';
+}
+
+export interface CorridorLinkState {
+  id: string;
+  fromIntersectionId: string;
+  toIntersectionId: string;
+  fromDepartureDirection: Direction;
+  toArrivalDirection: Direction;
+  distanceMeters: number;
+  nominalSpeedMps: number;
+  baseTravelTimeSec: number;
+  currentTravelTimeSec: number;
+  currentFixedTravelTimeSec: number;
+  vehiclesInTransit: number;
+  fixedVehiclesInTransit: number;
+  arrivingSoonCount: number;
+  greenWaveOffsetSec: number;
+  continuationRate: number;
+}
+
+export interface CorridorState {
+  corridorId: string;
+  simulationSecond: number;
+  corridorEpoch?: number;
+  greenWaveEnabled: boolean;
+  activeOptimizerSource?: 'local' | 'backend';
+  demandPolicy?: CorridorDemandPolicy;
+  intersections: IntersectionControllerState[];
+  links: CorridorLinkState[];
+  adaptiveVehiclesInTransit: CorridorTransitRecord[];
+  fixedVehiclesInTransit: CorridorTransitRecord[];
+  perIntersectionQueueCounts: Record<string, number>;
+  perIntersectionFixedQueueCounts: Record<string, number>;
+  coordinatedNodes: string[];
+  bottleneckIntersectionId: string | null;
+  overallCongestion: CongestionStatus;
+  totalVehiclesQueued: number;
+  totalFixedVehiclesQueued: number;
+  totalVehiclesServed: number;
+  totalAdaptiveInTransit: number;
+  totalFixedInTransit: number;
+  averageWaitTimeOverall: number;
+  corridorDiagnostics?: AIActivityLogEntry[];
+}
+
+export interface CorridorNodeTelemetry {
+  intersectionId: string;
+  nsVehicles: number;
+  ewVehicles: number;
+  nsDensity: number;
+  ewDensity: number;
+  nsMaxWaitTime: number;
+  ewMaxWaitTime: number;
+  currentPhase: SignalState;
+  phaseTimeElapsed: number;
+  minGreen: number;
+  maxGreen: number;
+  starvationThreshold: number;
+  emergencyDirection: Direction | null;
+}
+
+export interface CorridorLinkTelemetry {
+  fromId: string;
+  toId: string;
+  direction: Direction;
+  adaptiveInTransit: number;
+  fixedInTransit: number;
+  travelTimeSec: number;
+  downstreamDensity: number;
+  arrivingSoonCount: number;
+}
+
+export interface CorridorOptimizationRequest {
+  simulationSecond: number;
+  greenWaveEnabled: boolean;
+  corridorOrder: string[];
+  links: CorridorLinkTelemetry[];
+  intersections: CorridorNodeTelemetry[];
+}
+
+export interface IntersectionOptimizationDecision {
+  intersectionId: string;
+  selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  recommendedGreenDuration: number;
+  congestionStatus: CongestionStatus;
+  greenWaveApplied: boolean;
+  spillbackThrottled: boolean;
+  reason: string;
+  metrics: {
+    nsScore: number;
+    ewScore: number;
+    starvationThreshold: number;
+  };
+}
+
+export interface CorridorOptimizationResponse {
+  simulationSecond: number;
+  algorithm: string;
+  corridorMetrics: {
+    targetProgressionOffsetSec: number;
+    greenWaveActive: boolean;
+    coordinatedNodes: string[];
+    bottleneckIntersectionId: string | null;
+    totalInTransitAdaptive?: number;
+    totalInTransitFixed?: number;
+  };
+  decisions: Record<string, IntersectionOptimizationDecision>;
 }

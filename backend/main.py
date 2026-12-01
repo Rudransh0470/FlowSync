@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from typing import Optional, List, Dict
+from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Optional, List, Dict, Literal
 import time
 
 app = FastAPI(
@@ -21,6 +21,15 @@ app.add_middleware(
 
 START_TIME = time.time()
 
+VALID_SIGNAL_PHASES = {
+    "NORTH_SOUTH_GREEN",
+    "NORTH_SOUTH_YELLOW",
+    "ALL_RED",
+    "EAST_WEST_GREEN",
+    "EAST_WEST_YELLOW",
+}
+
+
 class OptimizationRequest(BaseModel):
     nsVehicles: int = Field(..., ge=0, description="Total queued vehicles on North and South approaches")
     ewVehicles: int = Field(..., ge=0, description="Total queued vehicles on East and West approaches")
@@ -33,10 +42,12 @@ class OptimizationRequest(BaseModel):
     maxGreen: Optional[int] = Field(60, ge=1, description="Maximum green duration constraint in seconds")
     starvationThreshold: Optional[int] = Field(50, ge=1, description="Wait time threshold for anti-starvation override")
 
+
 class OptimizationMetrics(BaseModel):
     nsScore: float
     ewScore: float
     starvationThreshold: float
+
 
 class OptimizationResponse(BaseModel):
     selectedPhase: str
@@ -46,28 +57,107 @@ class OptimizationResponse(BaseModel):
     algorithm: str
     metrics: OptimizationMetrics
 
-@app.get("/")
-def root():
-    return {
-        "service": "FlowSync Adaptive Traffic Signal Optimization API",
-        "status": "operational",
-        "documentation": "/docs"
-    }
 
-@app.get("/api/health")
-def health_check():
-    return {
-        "status": "healthy",
-        "version": "1.0.0",
-        "uptimeSeconds": round(time.time() - START_TIME, 1),
-        "engine": "Deterministic Webster Heuristic (Non-ML)"
-    }
+class CorridorNodeTelemetry(BaseModel):
+    intersectionId: str = Field(..., min_length=1, description="Unique intersection identifier")
+    nsVehicles: int = Field(..., ge=0, description="Total queued vehicles on North and South approaches")
+    ewVehicles: int = Field(..., ge=0, description="Total queued vehicles on East and West approaches")
+    nsDensity: int = Field(..., ge=0, le=100, description="Average North-South density (0-100%)")
+    ewDensity: int = Field(..., ge=0, le=100, description="Average East-West density (0-100%)")
+    nsMaxWaitTime: int = Field(..., ge=0, description="Max wait time on North-South in seconds")
+    ewMaxWaitTime: int = Field(..., ge=0, description="Max wait time on East-West in seconds")
+    currentPhase: str = Field(..., min_length=1, description="Current active signal phase state")
+    phaseTimeElapsed: int = Field(..., ge=0, description="Seconds elapsed in current phase")
+    minGreen: int = Field(10, ge=1, le=120, description="Minimum green duration constraint")
+    maxGreen: int = Field(60, ge=1, le=300, description="Maximum green duration constraint")
+    starvationThreshold: int = Field(50, ge=1, le=300, description="Anti-starvation wait threshold")
+    emergencyDirection: Optional[Literal["north", "south", "east", "west"]] = Field(
+        None, description="Active emergency preemption direction if any"
+    )
 
-@app.post("/api/optimize", response_model=OptimizationResponse)
-def optimize_traffic(req: OptimizationRequest):
+    @field_validator("intersectionId")
+    @classmethod
+    def validate_intersection_id(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("intersectionId must not be empty")
+        return v.strip()
+
+    @field_validator("currentPhase")
+    @classmethod
+    def validate_current_phase(cls, v: str) -> str:
+        if v not in VALID_SIGNAL_PHASES:
+            raise ValueError(f"Unsupported currentPhase '{v}'. Must be one of {sorted(VALID_SIGNAL_PHASES)}")
+        return v
+
+
+class CorridorLinkTelemetry(BaseModel):
+    fromId: str = Field(..., min_length=1, description="Source intersection ID")
+    toId: str = Field(..., min_length=1, description="Destination intersection ID")
+    direction: Literal["north", "south", "east", "west"] = Field(..., description="Travel direction along link")
+    adaptiveInTransit: int = Field(..., ge=0, description="Vehicles currently in adaptive transit buffer")
+    fixedInTransit: int = Field(..., ge=0, description="Vehicles currently in fixed-time transit buffer")
+    travelTimeSec: int = Field(..., ge=1, description="Estimated link transit travel time in seconds")
+    downstreamDensity: int = Field(..., ge=0, le=100, description="Downstream approach density (0-100%)")
+    arrivingSoonCount: int = Field(0, ge=0, description="Adaptive vehicles arriving within near window")
+
+
+class CorridorOptimizationRequest(BaseModel):
+    simulationSecond: int = Field(..., ge=0, description="Shared corridor simulation clock second")
+    greenWaveEnabled: bool = Field(False, description="Whether green-wave coordination is enabled")
+    corridorOrder: List[str] = Field(..., min_length=1, description="Ordered list of intersection IDs in corridor")
+    links: List[CorridorLinkTelemetry] = Field(default_factory=list, description="Directed transit link states")
+    intersections: List[CorridorNodeTelemetry] = Field(..., min_length=1, description="Per-intersection telemetry records")
+
+    @model_validator(mode="after")
+    def validate_corridor_consistency(self) -> "CorridorOptimizationRequest":
+        seen_ids = set()
+        for node in self.intersections:
+            if node.intersectionId in seen_ids:
+                raise ValueError(f"Duplicate intersectionId '{node.intersectionId}' in intersections list")
+            seen_ids.add(node.intersectionId)
+
+        missing_from_nodes = [cid for cid in self.corridorOrder if cid not in seen_ids]
+        if missing_from_nodes:
+            raise ValueError(f"corridorOrder references missing intersections: {missing_from_nodes}")
+
+        return self
+
+
+class IntersectionOptimizationDecision(BaseModel):
+    intersectionId: str
+    selectedPhase: Literal["NORTH_SOUTH", "EAST_WEST"]
+    recommendedGreenDuration: int
+    congestionStatus: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
+    greenWaveApplied: bool
+    spillbackThrottled: bool
+    reason: str
+    metrics: OptimizationMetrics
+
+
+class CorridorMetricsSummary(BaseModel):
+    targetProgressionOffsetSec: int
+    greenWaveActive: bool
+    coordinatedNodes: List[str]
+    bottleneckIntersectionId: Optional[str] = None
+    totalInTransitAdaptive: int
+    totalInTransitFixed: int
+
+
+class CorridorOptimizationResponse(BaseModel):
+    simulationSecond: int
+    algorithm: str
+    corridorMetrics: CorridorMetricsSummary
+    decisions: Dict[str, IntersectionOptimizationDecision]
+
+
+def evaluate_single_intersection_optimization(
+    req: OptimizationRequest,
+    emergency_direction: Optional[str] = None
+) -> OptimizationResponse:
     """
-    Deterministic rule-based traffic signal optimization.
-    Prioritizes queue demand and density while strictly preventing corridor starvation.
+    Core deterministic rule-based traffic signal optimization logic.
+    Shared by both single-intersection (/api/optimize) and batched corridor (/api/corridor/optimize) endpoints.
+    Each intersection is evaluated strictly from its own local metrics.
     """
     min_green = req.minGreen if req.minGreen is not None else 10
     max_green = req.maxGreen if req.maxGreen is not None else 60
@@ -76,7 +166,7 @@ def optimize_traffic(req: OptimizationRequest):
 
     starvation_threshold = req.starvationThreshold if req.starvationThreshold is not None else 50
 
-    # Calculate composite demand scores
+    # Calculate composite demand scores from this node's local telemetry only
     ns_score = round(req.nsVehicles * 2.0 + req.nsDensity * 0.5 + req.nsMaxWaitTime * 1.5)
     ew_score = round(req.ewVehicles * 2.0 + req.ewDensity * 0.5 + req.ewMaxWaitTime * 1.5)
 
@@ -97,9 +187,18 @@ def optimize_traffic(req: OptimizationRequest):
     recommended_green = min_green
     reason = ""
 
+    # 0. Emergency preemption priority if reported on this node
+    if emergency_direction in ("north", "south"):
+        selected = "NORTH_SOUTH"
+        recommended_green = max(min_green, min(max_green, 45))
+        reason = f"EMERGENCY PREEMPTION: Priority vehicle active on {emergency_direction.upper()} approach. Recommending North-South clearance."
+    elif emergency_direction in ("east", "west"):
+        selected = "EAST_WEST"
+        recommended_green = max(min_green, min(max_green, 45))
+        reason = f"EMERGENCY PREEMPTION: Priority vehicle active on {emergency_direction.upper()} approach. Recommending East-West clearance."
+
     # 1. Anti-starvation checks (Guaranteed priority if wait exceeds threshold)
-    if req.ewMaxWaitTime >= starvation_threshold and req.nsMaxWaitTime >= starvation_threshold:
-        # Both corridors starving: prioritize whichever approach has waited longer
+    elif req.ewMaxWaitTime >= starvation_threshold and req.nsMaxWaitTime >= starvation_threshold:
         if req.ewMaxWaitTime >= req.nsMaxWaitTime:
             selected = "EAST_WEST"
             recommended_green = min(max_green, max(min_green, round(min_green + req.ewVehicles * 2.2)))
@@ -144,7 +243,6 @@ def optimize_traffic(req: OptimizationRequest):
                 recommended_green = min(max_green, max(min_green, min_green + extra))
                 reason = f"DEMAND RETENTION: East-West corridor flow maintained based on steady volume ({ew_score} pts)."
         else:
-            # North-South active
             if ew_score > ns_score * 1.25:
                 selected = "EAST_WEST"
                 extra = round(req.ewVehicles * 2.0 + req.ewDensity * 0.2)
@@ -168,6 +266,100 @@ def optimize_traffic(req: OptimizationRequest):
             starvationThreshold=float(starvation_threshold)
         )
     )
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "FlowSync Adaptive Traffic Signal Optimization API",
+        "status": "operational",
+        "documentation": "/docs"
+    }
+
+
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "version": "1.0.0",
+        "uptimeSeconds": round(time.time() - START_TIME, 1),
+        "engine": "Deterministic Webster Heuristic (Non-ML)"
+    }
+
+
+@app.post("/api/optimize", response_model=OptimizationResponse)
+def optimize_traffic(req: OptimizationRequest):
+    """
+    Deterministic rule-based single-intersection traffic signal optimization.
+    Prioritizes queue demand and density while strictly preventing corridor starvation.
+    """
+    return evaluate_single_intersection_optimization(req)
+
+
+@app.post("/api/corridor/optimize", response_model=CorridorOptimizationResponse)
+def optimize_corridor(req: CorridorOptimizationRequest):
+    """
+    Batched multi-intersection corridor optimization endpoint.
+    Evaluates each requested intersection independently using the deterministic heuristic
+    while recording corridor-wide transit diagnostics. Recommendations never bypass frontend safety interlocks.
+    """
+    decisions: Dict[str, IntersectionOptimizationDecision] = {}
+    bottleneck_id: Optional[str] = None
+    max_bottleneck_load = -1
+
+    for node in req.intersections:
+        single_req = OptimizationRequest(
+            nsVehicles=node.nsVehicles,
+            ewVehicles=node.ewVehicles,
+            nsDensity=node.nsDensity,
+            ewDensity=node.ewDensity,
+            nsMaxWaitTime=node.nsMaxWaitTime,
+            ewMaxWaitTime=node.ewMaxWaitTime,
+            currentPhase=node.currentPhase,
+            minGreen=node.minGreen,
+            maxGreen=node.maxGreen,
+            starvationThreshold=node.starvationThreshold,
+        )
+
+        node_result = evaluate_single_intersection_optimization(
+            single_req,
+            emergency_direction=node.emergencyDirection
+        )
+
+        decisions[node.intersectionId] = IntersectionOptimizationDecision(
+            intersectionId=node.intersectionId,
+            selectedPhase=node_result.selectedPhase,
+            recommendedGreenDuration=node_result.recommendedGreenDuration,
+            congestionStatus=node_result.congestionStatus,
+            greenWaveApplied=False,
+            spillbackThrottled=False,
+            reason=node_result.reason,
+            metrics=node_result.metrics,
+        )
+
+        total_node_veh = node.nsVehicles + node.ewVehicles
+        if node_result.congestionStatus in ("HIGH", "CRITICAL") and total_node_veh > max_bottleneck_load:
+            max_bottleneck_load = total_node_veh
+            bottleneck_id = node.intersectionId
+
+    total_adaptive_transit = sum(link.adaptiveInTransit for link in req.links)
+    total_fixed_transit = sum(link.fixedInTransit for link in req.links)
+    offset_sec = req.links[0].travelTimeSec if req.links else 12
+
+    return CorridorOptimizationResponse(
+        simulationSecond=req.simulationSecond,
+        algorithm="Deterministic Batched Multi-Intersection Heuristic (Independent Node Evaluation, No ML)",
+        corridorMetrics=CorridorMetricsSummary(
+            targetProgressionOffsetSec=offset_sec,
+            greenWaveActive=False,
+            coordinatedNodes=[],
+            bottleneckIntersectionId=bottleneck_id,
+            totalInTransitAdaptive=total_adaptive_transit,
+            totalInTransitFixed=total_fixed_transit,
+        ),
+        decisions=decisions,
+    )
+
 
 if __name__ == "__main__":
     import uvicorn
