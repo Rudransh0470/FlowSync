@@ -6,6 +6,7 @@ import {
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
   BackendEmergencyTelemetryEnvelope,
+  BenchmarkSuiteResult,
   CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
   CorridorAnomalySnapshot,
@@ -13,6 +14,8 @@ import {
   HistoricalAnalyticsSnapshot,
   HistoricalQueryFilter,
   HistoricalRecordBatchRequest,
+  LiveCorridorPerformanceTelemetry,
+  PerformanceAnalyticsSnapshot,
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
   Direction,
@@ -105,6 +108,8 @@ class BackendClient {
   private activeAnomalyEvalAbort: AbortController | null = null;
   private activeHistoryToken: number | null = null;
   private activeHistoryAbort: AbortController | null = null;
+  private activePerfToken: number | null = null;
+  private activePerfAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
 
@@ -228,6 +233,19 @@ class BackendClient {
 
   hasHistoricalSyncInFlight(): boolean {
     return this.activeHistoryToken !== null;
+  }
+
+  invalidatePerformanceRequests(): void {
+    const prev = this.activePerfAbort;
+    this.activePerfToken = null;
+    this.activePerfAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  hasPerformanceSyncInFlight(): boolean {
+    return this.activePerfToken !== null;
   }
 
   /**
@@ -1186,6 +1204,104 @@ class BackendClient {
       );
     } catch {
       // Backend historical reset failure never affects local simulation
+    }
+  }
+
+  /**
+   * Stage 7.4 Performance Analytics & Benchmark sync client (strictly advisory / read-only).
+   */
+  async submitPerformanceBenchmark(params: {
+    simulationEpoch: number;
+    simulationSecond: number;
+    requestId: string;
+    benchmark: BenchmarkSuiteResult;
+    liveTelemetry?: LiveCorridorPerformanceTelemetry;
+  }): Promise<PerformanceAnalyticsSnapshot | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.activePerfToken !== null) {
+      return null;
+    }
+
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activePerfToken = token;
+    this.activePerfAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/performance/benchmark`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+            simulationEpoch: params.simulationEpoch,
+            simulationSecond: params.simulationSecond,
+            requestId: params.requestId,
+            benchmark: params.benchmark,
+            liveTelemetry: params.liveTelemetry ?? null,
+          }),
+        },
+        1500,
+        controller
+      );
+
+      if (this.activePerfToken !== token) return null;
+      if (!res.ok) {
+        if (res.status >= 500) {
+          this.isAvailable = false;
+          this.lastChecked = Date.now();
+        }
+        return null;
+      }
+
+      const data = await res.json();
+      if (this.activePerfToken !== token) return null;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION ||
+        data.simulationEpoch !== params.simulationEpoch
+      ) {
+        return null;
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...(data as PerformanceAnalyticsSnapshot),
+        source: 'backend',
+        syncStatus: 'synced',
+      };
+    } catch {
+      if (this.activePerfToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
+      return null;
+    } finally {
+      if (this.activePerfToken === token) {
+        this.activePerfToken = null;
+        this.activePerfAbort = null;
+      }
+    }
+  }
+
+  async resetPerformanceBackend(simulationEpoch: number = 0): Promise<void> {
+    this.invalidatePerformanceRequests();
+    if (!this.isAvailable) return;
+    try {
+      const controller = new AbortController();
+      await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/performance/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
+        { method: 'POST', headers: { Accept: 'application/json' } },
+        1000,
+        controller
+      );
+    } catch {
+      // Backend reset failure never affects local simulation
     }
   }
 }

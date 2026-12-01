@@ -52,6 +52,12 @@ try:
         HistoricalTimeWindowSec,
         HistoricalTrendsResponseModel,
     )
+    from services.performance_service import (
+        DEFAULT_PERFORMANCE_SERVICE,
+        PerformanceAnalyticsSnapshotModel,
+        PerformanceBenchmarkSubmitRequestModel,
+        PerformanceCompareRequestModel,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -99,6 +105,12 @@ except ImportError:
         HistoricalRecordBatchRequestModel,
         HistoricalTimeWindowSec,
         HistoricalTrendsResponseModel,
+    )
+    from backend.services.performance_service import (
+        DEFAULT_PERFORMANCE_SERVICE,
+        PerformanceAnalyticsSnapshotModel,
+        PerformanceBenchmarkSubmitRequestModel,
+        PerformanceCompareRequestModel,
     )
 
 app = FastAPI(
@@ -945,6 +957,85 @@ def reset_historical_traffic_epoch(simulationEpoch: int = 0):
     """
     DEFAULT_HISTORY_SERVICE.reset_epoch(simulation_epoch=simulationEpoch)
     return DEFAULT_HISTORY_SERVICE.query(HistoricalQueryRequestModel(simulationEpoch=simulationEpoch))
+
+
+# Stage 7.4: Performance Analytics and Strategy Comparison Endpoints (Advisory / Read-Only)
+
+@app.post("/api/performance/benchmark", response_model=PerformanceAnalyticsSnapshotModel)
+def submit_performance_benchmark(req: PerformanceBenchmarkSubmitRequestModel):
+    """
+    Validates and retains bounded matched-seed benchmark results & live observational performance snapshots.
+    Strictly advisory / read-only; never issues traffic signal commands.
+    """
+    try:
+        return DEFAULT_PERFORMANCE_SERVICE.submit_benchmark(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/performance/compare")
+def compare_strategy_performance(req: PerformanceCompareRequestModel):
+    """
+    Compares Fixed, Webster, and Predictive strategies separating controlled matched-seed runs
+    from observational historical intervals.
+    """
+    return DEFAULT_PERFORMANCE_SERVICE.compare(req)
+
+
+@app.get("/api/performance/summary", response_model=PerformanceAnalyticsSnapshotModel)
+def get_performance_analytics_summary(
+    simulationEpoch: Optional[int] = None,
+    scenario: Optional[Literal["moderate", "rush_hour", "high_congestion"]] = None,
+):
+    """
+    Returns Stage 7.4 combined performance summary (live observations separated from benchmark runs).
+    """
+    return DEFAULT_PERFORMANCE_SERVICE.get_summary_snapshot(
+        simulation_epoch=simulationEpoch,
+        scenario=scenario,
+    )
+
+
+@app.get("/api/performance/intersections")
+def get_performance_intersections(simulationEpoch: Optional[int] = None):
+    """
+    Returns per-intersection comparison (INT-01..03), queue distribution, and bottleneck identification.
+    """
+    snap = DEFAULT_PERFORMANCE_SERVICE.get_summary_snapshot(simulation_epoch=simulationEpoch)
+    return {
+        "schemaVersion": snap.schemaVersion,
+        "simulationEpoch": snap.simulationEpoch,
+        "authoritativeAuthority": snap.authoritativeAuthority,
+        "intersections": snap.liveObservation.intersections,
+        "bottleneckIntersectionId": snap.liveObservation.bottleneckIntersectionId,
+        "highestThroughputIntersectionId": snap.liveObservation.highestThroughputIntersectionId,
+        "highestWaitIntersectionId": snap.liveObservation.highestWaitIntersectionId,
+        "mostCongestedIntersectionId": snap.liveObservation.mostCongestedIntersectionId,
+    }
+
+
+@app.get("/api/performance/strategies")
+def get_performance_strategies(simulationEpoch: Optional[int] = None):
+    """
+    Returns controlled matched-seed benchmark comparisons separately from observational historical strategy data.
+    """
+    snap = DEFAULT_PERFORMANCE_SERVICE.get_summary_snapshot(simulation_epoch=simulationEpoch)
+    return {
+        "schemaVersion": snap.schemaVersion,
+        "simulationEpoch": snap.simulationEpoch,
+        "authoritativeAuthority": snap.authoritativeAuthority,
+        "controlledBenchmark": snap.latestBenchmark.strategyReports if snap.latestBenchmark else [],
+        "historicalObservations": snap.liveObservation.historicalStrategyComparisons,
+    }
+
+
+@app.post("/api/performance/reset", response_model=PerformanceAnalyticsSnapshotModel)
+def reset_performance_analytics(simulationEpoch: int = 0):
+    """
+    Resets bounded Stage 7.4 performance analytics state cleanly across epoch resets.
+    """
+    DEFAULT_PERFORMANCE_SERVICE.reset_epoch(simulation_epoch=simulationEpoch)
+    return DEFAULT_PERFORMANCE_SERVICE.get_summary_snapshot(simulation_epoch=simulationEpoch)
 
 
 # Stage 6.3: Versioned Backend Emergency Telemetry, Priority Sync & Operator Validation Endpoints

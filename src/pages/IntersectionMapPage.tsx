@@ -5,6 +5,7 @@ import { CorridorAnomalyPanel } from '../components/corridor/CorridorAnomalyPane
 import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
 import { CorridorHistoricalPanel } from '../components/corridor/CorridorHistoricalPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
+import { CorridorPerformancePanel } from '../components/corridor/CorridorPerformancePanel';
 import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
 import { CorridorPredictionPanel } from '../components/corridor/CorridorPredictionPanel';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
@@ -178,6 +179,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Stage 7.3 Historical Traffic Analysis */}
       <CorridorHistoricalPanel />
+
+      {/* Stage 7.4 Performance Analytics & Matched Strategy Benchmarks */}
+      <CorridorPerformancePanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

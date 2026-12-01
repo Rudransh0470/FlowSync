@@ -8,6 +8,8 @@ import {
   BackendEmergencyStatusSnapshot,
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
+  BenchmarkConfigSpec,
+  BenchmarkSuiteResult,
   CORRIDOR_BROADCAST_TARGET,
   CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
@@ -40,10 +42,13 @@ import {
   InteriorDemandMode,
   InternalVehicleRecord,
   IntersectionControllerState,
+  LiveCorridorPerformanceTelemetry,
   OperatorEmergencyDispatchResult,
   OperatorEmergencyRequestInput,
   OptimizationDecision,
   OptimizationStrategy,
+  PerformanceAnalyticsSnapshot,
+  PerformanceSyncStatus,
   PlatoonDetectionConfig,
   SimulationConfig,
   SpillbackConfig,
@@ -71,6 +76,11 @@ import { CorridorSpillbackMonitor } from './spillbackProtection';
 import { computeAdvancedCorridorPrediction, maxSpillbackRisk } from './corridorPrediction';
 import { TrafficAnomalyManager } from './anomalyDetector';
 import { HistoricalTrafficService } from './historicalTrafficService';
+import {
+  PerformanceAnalyticsService,
+  buildIntersectionPerformanceReports,
+  runMatchedStrategyBenchmarkSuite,
+} from './performanceAnalytics';
 import { maxRiskLevel } from './predictionEngine';
 import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
@@ -107,6 +117,7 @@ export interface CorridorCoordinatorOptions {
   emergencyPreemptionConfig?: Partial<EmergencyPreemptionConfig>;
   enableCorridorEmergencyPreemption?: boolean;
   historyCollectionIntervalSec?: number;
+  baseSeed?: number;
 }
 
 export interface DetectedPlatoon {
@@ -274,6 +285,27 @@ export class CorridorCoordinator {
   private readonly enableSpillbackProtection: boolean;
   private platoonVehiclesArrivedTotal: number = 0;
   private platoonVehiclesArrivedOnGreen: number = 0;
+  // Stage 7.4 Read-Only Corridor Observational Metrics
+  private transitArrivalsCount: number = 0;
+  private transitTravelTimeSumSec: number = 0;
+  private transitStopsOnArrivalCount: number = 0;
+  private perfSaturationSecondsTotal: number = 0;
+  private perfSafetyViolationsCount: number = 0;
+  private perfMaxQueueByNode: Map<string, number> = new Map();
+  private perfMaxWaitByNode: Map<string, number> = new Map();
+  private perfRecordedEmergencyClearances: Map<string, number> = new Map();
+  private perfRecordedEmergencyResponses: Map<string, number> = new Map();
+  private readonly performanceService: PerformanceAnalyticsService = new PerformanceAnalyticsService();
+  private perfSequence: number = 0;
+  private activePerfToken: number | null = null;
+  private activePerfRequestId: string | null = null;
+  private acceptedPerfRequestIds: Set<string> = new Set();
+  private perfSyncStatus: PerformanceSyncStatus = 'fallback_local';
+  private perfLastBackendSyncSimSec: number | null = null;
+  private perfLastAcceptedReqId: string | null = null;
+  private perfStaleRejections: number = 0;
+  private perfDupRejections: number = 0;
+  private perfLastError: string | null = null;
 
   constructor(options: CorridorCoordinatorOptions = {}) {
     this.corridorId = options.corridorId ?? 'corridor-main-street';
@@ -312,12 +344,12 @@ export class CorridorCoordinator {
     this.orderedNodeIds = DEFAULT_CORRIDOR_NODES.map((n) => n.id);
 
     // Instantiate three strictly isolated IntersectionController instances under batched backend control
-    DEFAULT_CORRIDOR_NODES.forEach((node) => {
+    DEFAULT_CORRIDOR_NODES.forEach((node, idx) => {
       const isInterior = this.interiorNodeIds.has(node.id);
       const controller = new IntersectionController({
         id: node.id,
         name: node.name,
-        arrivalSeed: node.arrivalSeed,
+        arrivalSeed: options.baseSeed !== undefined ? options.baseSeed + idx * 1111 : node.arrivalSeed,
         config: options.config ? { ...options.config } : undefined,
         fixedPlan: {
           nsGreenDuration: 38,
@@ -655,6 +687,7 @@ export class CorridorCoordinator {
     this.updateLocalAnomalies(anomalyReq);
     this.dispatchAsyncAnomalyEvaluation(anomalyReq);
     this.collectAndSyncHistoricalInterval(t);
+    this.updatePerformanceMetricsTick(t);
     this.dispatchAsyncBackendEmergencySync();
 
     return this.getCorridorState();
@@ -2441,6 +2474,290 @@ export class CorridorCoordinator {
   }
 
   /**
+   * Stage 7.4 strictly read-only per-tick performance observation collector.
+   * Updates max queues/waits, saturation duration, safety invariant faults,
+   * and emergency response/clearance durations without modifying signal control.
+   */
+  private updatePerformanceMetricsTick(simSec: number): void {
+    let anySaturated = false;
+    const spillSnap = this.spillbackMonitor.getSnapshot(this.enableSpillbackProtection);
+    if (spillSnap.saturatedLinkCount > 0) {
+      anySaturated = true;
+    }
+    if (anySaturated) {
+      this.perfSaturationSecondsTotal += 1;
+    }
+
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      const inter = ctrl.intersection;
+      if (inter.safetyViolationDetected) {
+        this.perfSafetyViolationsCount += 1;
+      }
+      const a = inter.approaches;
+      const nodeMaxW = Math.max(
+        a.north.currentWaitTime,
+        a.south.currentWaitTime,
+        a.east.currentWaitTime,
+        a.west.currentWaitTime
+      );
+      this.perfMaxQueueByNode.set(
+        id,
+        Math.max(this.perfMaxQueueByNode.get(id) ?? 0, inter.totalVehiclesQueued)
+      );
+      this.perfMaxWaitByNode.set(id, Math.max(this.perfMaxWaitByNode.get(id) ?? 0, nodeMaxW));
+    });
+
+    const epSnap = this.emergencyPriorityManager.getSnapshot(simSec);
+    epSnap.activeRequests.forEach((req) => {
+      if (
+        (req.status === 'serving' || req.status === 'preparing' || req.status === 'active') &&
+        !this.perfRecordedEmergencyResponses.has(req.vehicleId)
+      ) {
+        const respSec =
+          req.servingStartedSecond !== null
+            ? Math.max(0, req.servingStartedSecond - req.createdAtSecond)
+            : Math.max(0, simSec - req.createdAtSecond);
+        this.perfRecordedEmergencyResponses.set(req.vehicleId, respSec);
+      }
+    });
+
+    const trSnap = this.emergencyTracker.getSnapshot(simSec);
+    trSnap.recentVehicles.forEach((v) => {
+      if (v.status === 'cleared' && !this.perfRecordedEmergencyClearances.has(v.vehicleId)) {
+        this.perfRecordedEmergencyClearances.set(
+          v.vehicleId,
+          Math.max(1, v.lastUpdatedSecond - v.detectedAtSecond)
+        );
+      }
+    });
+  }
+
+  public getLivePerformanceTelemetry(): LiveCorridorPerformanceTelemetry {
+    const trSnap = this.emergencyTracker.getSnapshot(this.corridorSecond);
+    const epSnap = this.emergencyPriorityManager.getSnapshot(this.corridorSecond);
+    const plSnap = this.platoonTracker.getSnapshot(this.corridorSecond);
+
+    let uniqueCorridorVehiclesServed = 0;
+    let intersectionPassesServed = 0;
+    const maxQueueByNode: Record<string, number> = {};
+    const maxWaitByNode: Record<string, number> = {};
+
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      intersectionPassesServed += ctrl.intersection.totalVehiclesServed;
+      const tb = ctrl.getTrafficBreakdown();
+      uniqueCorridorVehiclesServed += tb.adaptive.corridorExited;
+      maxQueueByNode[id] = this.perfMaxQueueByNode.get(id) ?? ctrl.intersection.totalVehiclesQueued;
+      maxWaitByNode[id] = this.perfMaxWaitByNode.get(id) ?? 0;
+    });
+
+    const completedEmergencyUnits = trSnap.recentVehicles.filter((v) => v.status === 'cleared').length;
+    const totalEmergencyUnits = trSnap.activeVehicles.length + trSnap.recentVehicles.length;
+
+    return {
+      simulationEpoch: this.corridorEpoch,
+      simulationSecond: this.corridorSecond,
+      durationSec: this.corridorSecond,
+      uniqueCorridorVehiclesServed,
+      intersectionPassesServed,
+      maxQueueByNode,
+      maxWaitByNode,
+      saturationSecondsTotal: this.perfSaturationSecondsTotal,
+      transitArrivalsCount: this.transitArrivalsCount,
+      transitTravelTimeSumSec: this.transitTravelTimeSumSec,
+      transitStopsOnArrivalCount: this.transitStopsOnArrivalCount,
+      platoonDetectedCount: plSnap.totalDetectedCount,
+      platoonArrivedCount: plSnap.totalArrivedCount,
+      platoonVehiclesArrivedTotal: this.platoonVehiclesArrivedTotal,
+      platoonVehiclesArrivedOnGreen: this.platoonVehiclesArrivedOnGreen,
+      emergencyUnitsTotal: totalEmergencyUnits,
+      emergencyUnitsCompleted: completedEmergencyUnits,
+      emergencyResponseTimeSamplesSec: Array.from(this.perfRecordedEmergencyResponses.values()),
+      emergencyClearanceTimeSamplesSec: Array.from(this.perfRecordedEmergencyClearances.values()),
+      emergencyPreemptionActivations: epSnap.totalRequestsCreated,
+      safetyInvariantViolations: this.perfSafetyViolationsCount,
+      strategyPerNode: this.getCorridorStrategies(),
+      globalStrategy: this.strategy,
+    };
+  }
+
+  /**
+   * Executes a reproducible matched-seed Stage 7.4 comparison benchmark across
+   * Fixed, Webster, and Predictive strategies plus feature impact controls,
+   * using isolated coordinator instances without mutating this live corridor.
+   */
+  public runMatchedPerformanceBenchmark(
+    partialConfig: Partial<BenchmarkConfigSpec> = {}
+  ): BenchmarkSuiteResult {
+    const config: BenchmarkConfigSpec = {
+      scenario: partialConfig.scenario ?? 'moderate',
+      durationSec: Math.max(30, Math.min(600, Math.round(partialConfig.durationSec ?? 120))),
+      baseSeed: Math.max(1, Math.round(partialConfig.baseSeed ?? 8400)),
+      collectionIntervalSec: Math.max(1, Math.round(partialConfig.collectionIntervalSec ?? 5)),
+      greenWaveEnabled: partialConfig.greenWaveEnabled ?? true,
+      enableSpillbackProtection: partialConfig.enableSpillbackProtection ?? true,
+      enableCorridorEmergencyPreemption: partialConfig.enableCorridorEmergencyPreemption ?? true,
+      repeatedRuns: Math.max(1, Math.min(5, Math.round(partialConfig.repeatedRuns ?? 1))),
+    };
+
+    const result = runMatchedStrategyBenchmarkSuite({
+      config,
+      simulationEpoch: this.corridorEpoch,
+      generatedAtSimSec: this.corridorSecond,
+      includeFeatureImpacts: true,
+      executor: (runParams) => {
+        const sim = new CorridorCoordinator({
+          strategy: runParams.strategy,
+          baseSeed: runParams.seed,
+          greenWaveEnabled: runParams.greenWaveEnabled,
+          enableSpillbackProtection: runParams.enableSpillbackProtection,
+          enableCorridorEmergencyPreemption: runParams.enableCorridorEmergencyPreemption,
+          historyCollectionIntervalSec: runParams.collectionIntervalSec,
+          config: { arrivalRateLevel: runParams.arrivalRateLevel },
+        });
+        sim.setUseBackendOptimizer(false);
+
+        for (let t = 1; t <= runParams.durationSec; t++) {
+          if (runParams.injectEmergencyAtSec !== undefined && t === runParams.injectEmergencyAtSec) {
+            sim.submitOperatorEmergencyRequest({
+              category: 'ambulance',
+              intersectionId: 'int-01',
+              travelDirection: 'south',
+              vehicleId: `bench-amb-${runParams.strategy}-${runParams.seed}`,
+            });
+          }
+          sim.step();
+        }
+
+        const records = sim.getHistoricalService().getRecordsForEpoch(0);
+        const liveTelemetry = sim.getLivePerformanceTelemetry();
+        const intersections = buildIntersectionPerformanceReports({
+          records,
+          liveTelemetry,
+        });
+        return { records, liveTelemetry, intersections };
+      },
+    });
+
+    this.performanceService.addBenchmarkResult(result);
+
+    if (this.useBackendOptimizer && !backendClient.hasPerformanceSyncInFlight()) {
+      const requestEpoch = this.corridorEpoch;
+      const reqId = `perf-e${requestEpoch}-t${this.corridorSecond}-s${++this.perfSequence}`;
+      const token = this.perfSequence;
+      const dispatchSimSec = this.corridorSecond;
+      this.activePerfToken = token;
+      this.activePerfRequestId = reqId;
+      this.perfSyncStatus = 'syncing';
+
+      backendClient
+        .submitPerformanceBenchmark({
+          simulationEpoch: requestEpoch,
+          simulationSecond: dispatchSimSec,
+          requestId: reqId,
+          benchmark: result,
+          liveTelemetry: this.getLivePerformanceTelemetry(),
+        })
+        .then((snap) => {
+          if (
+            !this.useBackendOptimizer ||
+            this.corridorEpoch !== requestEpoch ||
+            this.activePerfToken !== token ||
+            this.activePerfRequestId !== reqId
+          ) {
+            return;
+          }
+          if (!snap) {
+            this.perfSyncStatus = backendClient.getAvailable() ? 'fallback_local' : 'offline';
+            this.perfLastError = backendClient.getAvailable()
+              ? 'Backend performance sync returned invalid payload; local analytics active'
+              : 'Backend unreachable; deterministic local analytics active';
+            return;
+          }
+          this.applyValidatedBackendPerformanceResponse(snap, dispatchSimSec, requestEpoch, reqId);
+        })
+        .catch(() => {
+          if (this.corridorEpoch === requestEpoch && this.activePerfToken === token) {
+            this.perfSyncStatus = 'offline';
+            this.perfLastError = 'Backend performance sync error; local analytics active';
+          }
+        })
+        .finally(() => {
+          if (this.activePerfToken === token) {
+            this.activePerfToken = null;
+            this.activePerfRequestId = null;
+          }
+        });
+    }
+
+    return result;
+  }
+
+  public applyValidatedBackendPerformanceResponse(
+    snap: PerformanceAnalyticsSnapshot,
+    dispatchSimSec: number,
+    expectedEpoch: number = this.corridorEpoch,
+    expectedRequestId?: string
+  ): boolean {
+    if (!snap || typeof snap !== 'object') return false;
+    if (snap.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
+      this.perfStaleRejections += 1;
+      return false;
+    }
+    if (snap.simulationEpoch !== this.corridorEpoch || snap.simulationEpoch !== expectedEpoch) {
+      this.perfStaleRejections += 1;
+      return false;
+    }
+    if (expectedRequestId && snap.lastAcceptedRequestId && snap.lastAcceptedRequestId !== expectedRequestId) {
+      this.perfStaleRejections += 1;
+      return false;
+    }
+    if (expectedRequestId && this.acceptedPerfRequestIds.has(expectedRequestId)) {
+      this.perfDupRejections += 1;
+      return false;
+    }
+    const age = this.corridorSecond - dispatchSimSec;
+    if (!Number.isFinite(age) || age < 0 || age > 10) {
+      this.perfStaleRejections += 1;
+      return false;
+    }
+
+    if (expectedRequestId) {
+      this.acceptedPerfRequestIds.add(expectedRequestId);
+      if (this.acceptedPerfRequestIds.size > 100) {
+        const oldest = this.acceptedPerfRequestIds.values().next().value;
+        if (oldest !== undefined) this.acceptedPerfRequestIds.delete(oldest);
+      }
+      this.perfLastAcceptedReqId = expectedRequestId;
+    }
+    this.perfSyncStatus = 'synced';
+    this.perfLastBackendSyncSimSec = snap.simulationSecond;
+    this.perfLastError = null;
+    return true;
+  }
+
+  public getPerformanceAnalyticsSnapshot(): PerformanceAnalyticsSnapshot {
+    const base = this.performanceService.buildSnapshot({
+      epochRecords: this.historicalService.getRecordsForEpoch(this.corridorEpoch),
+      liveTelemetry: this.getLivePerformanceTelemetry(),
+      collectionIntervalSec: this.historicalService.getCollectionIntervalSec(),
+    });
+    return {
+      ...base,
+      source: this.perfSyncStatus === 'synced' && this.useBackendOptimizer ? 'backend' : 'local',
+      syncStatus: this.useBackendOptimizer ? this.perfSyncStatus : 'fallback_local',
+      lastBackendSyncSimSec: this.perfLastBackendSyncSimSec,
+      lastAcceptedRequestId: this.perfLastAcceptedReqId,
+      staleRejections: this.perfStaleRejections,
+      duplicateRejections: this.perfDupRejections,
+      lastError: this.perfLastError,
+    };
+  }
+
+  /**
    * Assembles one batched telemetry payload for all corridor intersections and dispatches
    * asynchronously to POST /api/corridor/optimize. Enforces throttling (>= 2s),
    * request token isolation, per-node epoch & strategyVersion checks, and 0..6s staleness bounds.
@@ -2852,11 +3169,18 @@ export class CorridorCoordinator {
 
         if (accepted === 1) {
           deliveredIds.add(record.vehicleId);
-          if (mode === 'adaptive' && this.platoonTracker.isTrackedVehicle(record.vehicleId)) {
-            this.platoonVehiclesArrivedTotal += 1;
-            const approachLight = destController.intersection.approaches[record.arrivalDirection].signalLight;
-            if (approachLight === 'GREEN') {
-              this.platoonVehiclesArrivedOnGreen += 1;
+          if (mode === 'adaptive') {
+            this.transitArrivalsCount += 1;
+            this.transitTravelTimeSumSec += Math.max(1, currentSecond - record.entrySecond);
+            const destLight = destController.intersection.approaches[record.arrivalDirection].signalLight;
+            if (destLight !== 'GREEN') {
+              this.transitStopsOnArrivalCount += 1;
+            }
+            if (this.platoonTracker.isTrackedVehicle(record.vehicleId)) {
+              this.platoonVehiclesArrivedTotal += 1;
+              if (destLight === 'GREEN') {
+                this.platoonVehiclesArrivedOnGreen += 1;
+              }
             }
           }
         } else {
@@ -2931,6 +3255,14 @@ export class CorridorCoordinator {
     this.historicalLastAcceptedReqId = null;
     this.historicalLastError = null;
     this.historicalService.resetForEpoch(this.corridorEpoch);
+    this.activePerfToken = null;
+    this.activePerfRequestId = null;
+    this.acceptedPerfRequestIds.clear();
+    this.perfSyncStatus = 'fallback_local';
+    this.perfLastBackendSyncSimSec = null;
+    this.perfLastAcceptedReqId = null;
+    this.perfLastError = null;
+    this.performanceService.resetForEpoch(this.corridorEpoch);
     this.backendEmergencyStatus = {
       syncStatus: 'fallback_local',
       lastSyncSimSec: null,
@@ -2955,6 +3287,7 @@ export class CorridorCoordinator {
     void backendClient.resetAdvancedPredictionBackend(this.corridorEpoch);
     void backendClient.resetAnomalyBackend(this.corridorEpoch);
     void backendClient.resetHistoricalBackend(this.corridorEpoch);
+    void backendClient.resetPerformanceBackend(this.corridorEpoch);
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -2977,6 +3310,15 @@ export class CorridorCoordinator {
     this.spillbackMonitor.reset();
     this.platoonVehiclesArrivedTotal = 0;
     this.platoonVehiclesArrivedOnGreen = 0;
+    this.transitArrivalsCount = 0;
+    this.transitTravelTimeSumSec = 0;
+    this.transitStopsOnArrivalCount = 0;
+    this.perfSaturationSecondsTotal = 0;
+    this.perfSafetyViolationsCount = 0;
+    this.perfMaxQueueByNode.clear();
+    this.perfMaxWaitByNode.clear();
+    this.perfRecordedEmergencyClearances.clear();
+    this.perfRecordedEmergencyResponses.clear();
   }
 
   public getSpillbackMonitor(): CorridorSpillbackMonitor {
@@ -3129,11 +3471,15 @@ export class CorridorCoordinator {
       this.activeHistoryToken = null;
       this.activeHistoryRequestId = null;
       this.historicalSyncStatus = 'fallback_local';
+      this.activePerfToken = null;
+      this.activePerfRequestId = null;
+      this.perfSyncStatus = 'fallback_local';
       backendClient.invalidateCorridorOptimizationRequest();
       backendClient.invalidateEmergencyRequests();
       backendClient.invalidateAdvancedPredictionRequests();
       backendClient.invalidateAnomalyRequests();
       backendClient.invalidateHistoricalRequests();
+      backendClient.invalidatePerformanceRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -3425,6 +3771,7 @@ export class CorridorCoordinator {
       advancedPrediction: this.getAdvancedPredictionSnapshot(),
       anomalySnapshot: this.getAnomalySnapshot(),
       historicalAnalytics: this.getHistoricalAnalyticsSnapshot(),
+      performanceAnalytics: this.getPerformanceAnalyticsSnapshot(),
       optimizationStrategy: this.strategy,
       nodeStrategies: this.getCorridorStrategies(),
       communication: this.getCommunicationSnapshot(),

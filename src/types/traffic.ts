@@ -356,6 +356,7 @@ export interface CorridorState {
   advancedPrediction?: AdvancedCorridorPredictionSnapshot | null;
   anomalySnapshot?: CorridorAnomalySnapshot | null;
   historicalAnalytics?: HistoricalAnalyticsSnapshot | null;
+  performanceAnalytics?: PerformanceAnalyticsSnapshot | null;
   optimizationStrategy?: OptimizationStrategy;
   nodeStrategies?: Record<string, OptimizationStrategy>;
   communication?: CorridorCommunicationSnapshot | null;
@@ -1421,5 +1422,216 @@ export interface HistoricalAnalyticsSnapshot {
   strategyHistory: StrategyHistoricalComparison[];
   eventTimeline: HistoricalEventTimelineEntry[];
   summary: HistoricalSummaryReport;
+  lastError: string | null;
+}
+
+// Stage 7.4: Performance Analytics and Strategy Comparison Contracts (Read-Only)
+
+export type BenchmarkScenarioProfile = 'moderate' | 'rush_hour' | 'high_congestion';
+
+export type PerformanceMetricKey =
+  | 'throughput'
+  | 'avgWait'
+  | 'avgQueue'
+  | 'congestionFreq';
+
+export interface PerformanceEfficiencyMetrics {
+  uniqueCorridorVehiclesServed: number;
+  intersectionPassesServed: number;
+  avgThroughputPerMin: number;
+  avgQueueLength: number;
+  maxQueueLength: number;
+  avgWaitTimeSec: number;
+  maxWaitTimeSec: number;
+  avgDensityPct: number;
+  maxDensityPct: number;
+}
+
+export interface PerformanceCongestionMetrics {
+  congestionIntervals: number;
+  congestionDurationSec: number;
+  congestionFrequencyPct: number;
+  spillbackIncidents: number;
+  downstreamSaturationDurationSec: number;
+}
+
+export interface PerformanceEmergencyMetrics {
+  totalEmergencyUnits: number;
+  completedEmergencyUnits: number;
+  emergencyCompletionRatePct: number | null;
+  avgEmergencyResponseTimeSec: number | null;
+  avgEmergencyClearanceTimeSec: number | null;
+  emergencyPreemptionActivations: number;
+  safetyInvariantViolations: number;
+}
+
+export interface PerformanceCorridorMetrics {
+  transitArrivalsCount: number;
+  avgCorridorTravelTimeSec: number | null;
+  platoonArrivalRatePct: number | null;
+  greenWaveArrivalRatePct: number | null;
+  stopsPerVehicle: number | null;
+}
+
+export interface StrategyVariabilityStats {
+  avgQueueStdDev: number;
+  avgWaitStdDev: number;
+  throughputStdDev: number;
+}
+
+export interface StrategyPerformanceReport {
+  strategy: OptimizationStrategy;
+  sampleCount: number;
+  runCount: number;
+  durationSec: number;
+  dataOrigin: 'controlled_benchmark' | 'historical_observation';
+  sufficientData: boolean;
+  efficiency: PerformanceEfficiencyMetrics;
+  congestion: PerformanceCongestionMetrics;
+  emergency: PerformanceEmergencyMetrics;
+  corridor: PerformanceCorridorMetrics;
+  variability: StrategyVariabilityStats | null;
+  confidenceNote: string;
+}
+
+export interface IntersectionPerformanceReport {
+  intersectionId: string;
+  recordCount: number;
+  totalServed: number;
+  throughputSharePct: number;
+  avgQueueLength: number;
+  maxQueueLength: number;
+  queueSharePct: number;
+  avgWaitTimeSec: number;
+  maxWaitTimeSec: number;
+  avgDensityPct: number;
+  congestionFrequencyPct: number;
+  spillbackIncidents: number;
+  emergencyActivations: number;
+  bottleneckScore: number;
+  roles: string[];
+}
+
+export interface FeatureImpactComparison {
+  featureName: 'green_wave' | 'spillback_protection' | 'emergency_preemption';
+  label: string;
+  available: boolean;
+  unavailableReason: string | null;
+  scenario: BenchmarkScenarioProfile;
+  baseSeed: number;
+  durationSec: number;
+  strategy: OptimizationStrategy;
+  enabledSummary: {
+    uniqueVehiclesServed: number;
+    avgQueueLength: number;
+    avgWaitTimeSec: number;
+    congestionFrequencyPct: number;
+    spillbackIncidents: number;
+    greenWaveArrivalRatePct: number | null;
+    avgEmergencyClearanceSec: number | null;
+    safetyViolations: number;
+  } | null;
+  disabledSummary: {
+    uniqueVehiclesServed: number;
+    avgQueueLength: number;
+    avgWaitTimeSec: number;
+    congestionFrequencyPct: number;
+    spillbackIncidents: number;
+    greenWaveArrivalRatePct: number | null;
+    avgEmergencyClearanceSec: number | null;
+    safetyViolations: number;
+  } | null;
+  deltas: {
+    avgWaitDeltaSec: number;
+    avgQueueDelta: number;
+    throughputDelta: number;
+    spillbackDelta: number;
+  } | null;
+}
+
+export interface BenchmarkConfigSpec {
+  scenario: BenchmarkScenarioProfile;
+  durationSec: number;
+  baseSeed: number;
+  collectionIntervalSec: number;
+  greenWaveEnabled: boolean;
+  enableSpillbackProtection: boolean;
+  enableCorridorEmergencyPreemption: boolean;
+  repeatedRuns: number;
+}
+
+export interface BenchmarkSuiteResult {
+  benchmarkId: string;
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  generatedAtSimSec: number;
+  authoritativeAuthority: 'analytics_read_only';
+  config: BenchmarkConfigSpec;
+  strategyReports: StrategyPerformanceReport[];
+  intersectionReports: IntersectionPerformanceReport[];
+  featureImpacts: FeatureImpactComparison[];
+  bestThroughputStrategy: OptimizationStrategy | null;
+  lowestWaitStrategy: OptimizationStrategy | null;
+  bottleneckIntersectionId: string | null;
+  highestThroughputIntersectionId: string | null;
+  highestWaitIntersectionId: string | null;
+  mostCongestedIntersectionId: string | null;
+  safetyInvariantVerified: boolean;
+  methodologyNote: string;
+}
+
+export interface LiveCorridorPerformanceTelemetry {
+  simulationEpoch: number;
+  simulationSecond: number;
+  durationSec: number;
+  uniqueCorridorVehiclesServed: number;
+  intersectionPassesServed: number;
+  maxQueueByNode: Record<string, number>;
+  maxWaitByNode: Record<string, number>;
+  saturationSecondsTotal: number;
+  transitArrivalsCount: number;
+  transitTravelTimeSumSec: number;
+  transitStopsOnArrivalCount: number;
+  platoonDetectedCount: number;
+  platoonArrivedCount: number;
+  platoonVehiclesArrivedTotal: number;
+  platoonVehiclesArrivedOnGreen: number;
+  emergencyUnitsTotal: number;
+  emergencyUnitsCompleted: number;
+  emergencyResponseTimeSamplesSec: number[];
+  emergencyClearanceTimeSamplesSec: number[];
+  emergencyPreemptionActivations: number;
+  safetyInvariantViolations: number;
+  strategyPerNode: Record<string, OptimizationStrategy>;
+  globalStrategy: OptimizationStrategy;
+}
+
+export type PerformanceSyncStatus = 'synced' | 'syncing' | 'offline' | 'fallback_local';
+
+export interface PerformanceAnalyticsSnapshot {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  authoritativeAuthority: 'analytics_read_only';
+  source: 'local' | 'backend';
+  syncStatus: PerformanceSyncStatus;
+  lastBackendSyncSimSec: number | null;
+  lastAcceptedRequestId: string | null;
+  staleRejections: number;
+  duplicateRejections: number;
+  liveObservation: {
+    efficiency: PerformanceEfficiencyMetrics;
+    congestion: PerformanceCongestionMetrics;
+    emergency: PerformanceEmergencyMetrics;
+    corridor: PerformanceCorridorMetrics;
+    intersections: IntersectionPerformanceReport[];
+    historicalStrategyComparisons: StrategyPerformanceReport[];
+    bottleneckIntersectionId: string | null;
+    highestThroughputIntersectionId: string | null;
+    highestWaitIntersectionId: string | null;
+    mostCongestedIntersectionId: string | null;
+  };
+  benchmarkRuns: BenchmarkSuiteResult[];
+  latestBenchmark: BenchmarkSuiteResult | null;
   lastError: string | null;
 }

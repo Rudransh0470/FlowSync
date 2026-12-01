@@ -4,6 +4,8 @@ import { TrafficSimulationEngine } from '../engine/trafficEngine';
 import { backendClient } from '../services/backendClient';
 import {
   AIActivityLogEntry,
+  BenchmarkConfigSpec,
+  BenchmarkSuiteResult,
   CongestionForecast,
   ControlMode,
   CorridorState,
@@ -71,6 +73,7 @@ export interface TrafficContextType {
   forceCorridorNodeTransition: (intersectionId: string, phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
   submitOperatorEmergencyRequest: (input: OperatorEmergencyRequestInput) => OperatorEmergencyDispatchResult;
   queryHistoricalAnalytics: (filter?: HistoricalQueryFilter) => HistoricalAnalyticsSnapshot;
+  runMatchedPerformanceBenchmark: (config?: Partial<BenchmarkConfigSpec>) => BenchmarkSuiteResult;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
@@ -347,6 +350,14 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return corridor.queryHistoricalAnalytics(filter);
   };
 
+  const runMatchedPerformanceBenchmark = (
+    benchConfig?: Partial<BenchmarkConfigSpec>
+  ): BenchmarkSuiteResult => {
+    const result = corridor.runMatchedPerformanceBenchmark(benchConfig);
+    syncStateFromEngines(false);
+    return result;
+  };
+
   // Initial backend check and state sync + clean timer teardown
   useEffect(() => {
     checkBackendConnection();
@@ -405,6 +416,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         forceCorridorNodeTransition,
         submitOperatorEmergencyRequest,
         queryHistoricalAnalytics,
+        runMatchedPerformanceBenchmark,
       }}
     >
       {children}
