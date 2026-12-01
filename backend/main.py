@@ -37,6 +37,11 @@ try:
         AdvancedCorridorPredictionRequestModel,
         AdvancedCorridorPredictionResponseModel,
     )
+    from services.anomaly_service import (
+        DEFAULT_ANOMALY_SERVICE,
+        AnomalyEvaluationRequestModel,
+        CorridorAnomalySnapshotModel,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -69,6 +74,11 @@ except ImportError:
         DEFAULT_CORRIDOR_PREDICTOR,
         AdvancedCorridorPredictionRequestModel,
         AdvancedCorridorPredictionResponseModel,
+    )
+    from backend.services.anomaly_service import (
+        DEFAULT_ANOMALY_SERVICE,
+        AnomalyEvaluationRequestModel,
+        CorridorAnomalySnapshotModel,
     )
 
 app = FastAPI(
@@ -781,6 +791,37 @@ def reset_advanced_corridor_prediction(simulationEpoch: int = 0):
     """
     DEFAULT_CORRIDOR_PREDICTOR.reset(epoch=simulationEpoch)
     return DEFAULT_CORRIDOR_PREDICTOR.get_status_snapshot()
+
+
+# Stage 7.2: Intelligent Traffic Anomaly Detection Endpoints
+
+@app.post("/api/anomalies/evaluate", response_model=CorridorAnomalySnapshotModel)
+def evaluate_traffic_anomalies(req: AnomalyEvaluationRequestModel):
+    """
+    Deterministic Stage 7.2 anomaly detection endpoint validating epoch, strategyVersion,
+    timestamps, duplicates, and known corridor intersections. Advisory only.
+    """
+    try:
+        return DEFAULT_ANOMALY_SERVICE.evaluate(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/api/anomalies/status", response_model=CorridorAnomalySnapshotModel)
+def get_traffic_anomaly_status():
+    """
+    Returns active traffic anomalies, corridor-level correlated events, and bounded history.
+    """
+    return DEFAULT_ANOMALY_SERVICE.get_status_snapshot()
+
+
+@app.post("/api/anomalies/reset", response_model=CorridorAnomalySnapshotModel)
+def reset_traffic_anomaly_state(simulationEpoch: int = 0):
+    """
+    Resets Stage 7.2 anomaly detection state cleanly across simulation epoch resets.
+    """
+    DEFAULT_ANOMALY_SERVICE.reset(epoch=simulationEpoch)
+    return DEFAULT_ANOMALY_SERVICE.get_status_snapshot()
 
 
 # Stage 6.3: Versioned Backend Emergency Telemetry, Priority Sync & Operator Validation Endpoints

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, Pause, Play, Radio, RotateCcw, Server, StepForward } from 'lucide-react';
 import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalyticsPanel';
+import { CorridorAnomalyPanel } from '../components/corridor/CorridorAnomalyPanel';
 import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
 import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
@@ -170,6 +171,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Stage 7.1 Advanced Corridor Multi-Horizon Congestion Prediction */}
       <CorridorPredictionPanel />
+
+      {/* Stage 7.2 Intelligent Traffic Anomaly Monitor */}
+      <CorridorAnomalyPanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

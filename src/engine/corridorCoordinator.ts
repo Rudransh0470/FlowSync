@@ -4,6 +4,7 @@ import {
   AdvancedCorridorPredictionRequest,
   AdvancedCorridorPredictionResponse,
   AdvancedCorridorPredictionSnapshot,
+  AnomalyEvaluationRequest,
   BackendEmergencyStatusSnapshot,
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
@@ -11,6 +12,7 @@ import {
   CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
   CongestionStatus,
+  CorridorAnomalySnapshot,
   CorridorCommunicationSnapshot,
   CorridorDemandPolicy,
   CorridorEmergencyPrioritySnapshot,
@@ -66,6 +68,7 @@ import {
   computeAdvancedCorridorPrediction,
   maxSpillbackRisk,
 } from './corridorPrediction';
+import { TrafficAnomalyManager } from './anomalyDetector';
 import { maxRiskLevel } from './predictionEngine';
 import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
@@ -210,6 +213,15 @@ export class CorridorCoordinator {
   private lastAcceptedAdvancedPredSimSec: number = -1;
   private acceptedAdvancedPredRequestIds: Set<string> = new Set();
   private latestAdvancedPrediction: AdvancedCorridorPredictionSnapshot | null = null;
+  // Stage 7.2 Intelligent Traffic Anomaly Detection State
+  private readonly anomalyManager: TrafficAnomalyManager = new TrafficAnomalyManager();
+  private anomalySequence: number = 0;
+  private activeAnomalyToken: number | null = null;
+  private activeAnomalyRequestId: string | null = null;
+  private lastAnomalyDispatchSimSec: number = -10;
+  private lastAcceptedAnomalySimSec: number = -1;
+  private acceptedAnomalyRequestIds: Set<string> = new Set();
+  private latestAnomalySnapshot: CorridorAnomalySnapshot | null = null;
   private backendEmergencyStatus: BackendEmergencyStatusSnapshot = {
     syncStatus: 'fallback_local',
     lastSyncSimSec: null,
@@ -617,11 +629,14 @@ export class CorridorCoordinator {
     // 3.75 Stage 5.3 Intelligent Green-Wave Synchronization via Stage 5.1/5.2 telemetry
     this.synchronizeGreenWaveCorridor(t);
 
-    // 4. Batched non-blocking congestion prediction, Stage 7.1 corridor prediction & Stage 6.3 emergency sync (advisory only)
+    // 4. Batched non-blocking congestion prediction, Stage 7.1 prediction, Stage 7.2 anomaly evaluation & Stage 6.3 emergency sync (advisory only)
     this.dispatchAsyncCorridorPrediction(approachingByDest);
     const advReq = this.buildAdvancedCorridorPredictionRequest(t, approachingByDest);
     this.updateLocalAdvancedPrediction(advReq);
     this.dispatchAsyncAdvancedCorridorPrediction(advReq);
+    const anomalyReq = this.buildAnomalyEvaluationRequest(advReq);
+    this.updateLocalAnomalies(anomalyReq);
+    this.dispatchAsyncAnomalyEvaluation(anomalyReq);
     this.dispatchAsyncBackendEmergencySync();
 
     return this.getCorridorState();
@@ -1988,6 +2003,227 @@ export class CorridorCoordinator {
   }
 
   /**
+   * Stage 7.2 Intelligent Traffic Anomaly Detection request builder.
+   * Uses read-only telemetry and Stage 7.1 prediction context; never modifies signals.
+   */
+  public buildAnomalyEvaluationRequest(
+    advReq?: AdvancedCorridorPredictionRequest
+  ): AnomalyEvaluationRequest {
+    const baseReq = advReq ?? this.buildAdvancedCorridorPredictionRequest(this.corridorSecond);
+    const advSnap = this.latestAdvancedPrediction;
+    return {
+      schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+      simulationEpoch: baseReq.simulationEpoch,
+      simulationSecond: baseReq.simulationSecond,
+      strategyVersion: baseReq.strategyVersion,
+      requestId: `anom-e${baseReq.simulationEpoch}-v${baseReq.strategyVersion}-t${baseReq.simulationSecond}-s${++this.anomalySequence}`,
+      nodes: baseReq.intersections.map((nodeInp) => {
+        const ctrl = this.controllers.get(nodeInp.intersectionId);
+        const pred = advSnap?.nodePredictions?.[nodeInp.intersectionId];
+        return {
+          nodeInput: nodeInp,
+          arrivalRateLevel: ctrl?.config.arrivalRateLevel ?? 'moderate',
+          activePhase: ctrl?.intersection.currentPhase ?? 'NORTH_SOUTH_GREEN',
+          phaseTimeElapsed: ctrl?.intersection.phaseTimeElapsed ?? 0,
+          minGreenTime: ctrl?.config.minGreenTime ?? 10,
+          predictedQueue60s: pred?.horizons[60].predictedQueueLength ?? nodeInp.currentQueue,
+          predictedSpillbackRisk: pred?.predictedSpillbackRisk ?? nodeInp.downstreamSpillbackRisk,
+        };
+      }),
+    };
+  }
+
+  private updateLocalAnomalies(req: AnomalyEvaluationRequest): void {
+    const localSnap = this.anomalyManager.evaluate(req);
+    const prev = this.latestAnomalySnapshot;
+    const preserveRecentBackend =
+      Boolean(
+        this.useBackendOptimizer &&
+          prev &&
+          prev.source === 'backend' &&
+          prev.simulationEpoch === this.corridorEpoch &&
+          prev.strategyVersion === this.corridorStrategyVersion &&
+          prev.lastBackendSyncSimSec !== null &&
+          req.simulationSecond - prev.lastBackendSyncSimSec <= 2
+      );
+
+    this.latestAnomalySnapshot = {
+      ...localSnap,
+      source: preserveRecentBackend && prev ? prev.source : 'local',
+      syncStatus: !this.useBackendOptimizer
+        ? 'fallback_local'
+        : prev?.syncStatus ?? 'fallback_local',
+      lastBackendSyncSimSec: prev?.lastBackendSyncSimSec ?? null,
+      lastAcceptedRequestId: prev?.lastAcceptedRequestId ?? null,
+      staleRejections: prev?.staleRejections ?? 0,
+      duplicateRejections: prev?.duplicateRejections ?? 0,
+      lastError: prev?.lastError ?? null,
+    };
+  }
+
+  private dispatchAsyncAnomalyEvaluation(req: AnomalyEvaluationRequest): void {
+    if (!this.useBackendOptimizer) {
+      if (this.latestAnomalySnapshot) {
+        this.latestAnomalySnapshot.syncStatus = 'fallback_local';
+        this.latestAnomalySnapshot.source = 'local';
+      }
+      return;
+    }
+    if (this.corridorSecond - this.lastAnomalyDispatchSimSec < 2) return;
+    if (this.activeAnomalyToken !== null || backendClient.hasAnomalyEvalInFlight()) {
+      return;
+    }
+
+    const requestEpoch = req.simulationEpoch;
+    const requestStrategyVersion = req.strategyVersion;
+    const dispatchSimSec = req.simulationSecond;
+    const requestId = req.requestId;
+    const token = ++this.anomalySequence;
+
+    this.lastAnomalyDispatchSimSec = dispatchSimSec;
+    this.activeAnomalyToken = token;
+    this.activeAnomalyRequestId = requestId;
+    if (this.latestAnomalySnapshot) {
+      this.latestAnomalySnapshot.syncStatus = 'syncing';
+    }
+
+    backendClient
+      .evaluateTrafficAnomalies(req)
+      .then((res) => {
+        if (
+          !this.useBackendOptimizer ||
+          this.corridorEpoch !== requestEpoch ||
+          this.corridorStrategyVersion !== requestStrategyVersion ||
+          this.activeAnomalyToken !== token ||
+          this.activeAnomalyRequestId !== requestId
+        ) {
+          return;
+        }
+        if (!res) {
+          if (this.latestAnomalySnapshot) {
+            this.latestAnomalySnapshot.syncStatus = backendClient.getAvailable()
+              ? 'fallback_local'
+              : 'offline';
+            this.latestAnomalySnapshot.source = 'local';
+            this.latestAnomalySnapshot.lastError = backendClient.getAvailable()
+              ? 'Backend returned no valid anomaly payload; local detector active'
+              : 'Backend unreachable; deterministic local anomaly detector active';
+          }
+          return;
+        }
+        this.applyValidatedBackendAnomalyResponse(
+          res,
+          dispatchSimSec,
+          requestEpoch,
+          requestStrategyVersion,
+          requestId
+        );
+      })
+      .catch(() => {
+        if (
+          this.corridorEpoch === requestEpoch &&
+          this.activeAnomalyToken === token &&
+          this.latestAnomalySnapshot
+        ) {
+          this.latestAnomalySnapshot.syncStatus = 'offline';
+          this.latestAnomalySnapshot.source = 'local';
+          this.latestAnomalySnapshot.lastError =
+            'Backend anomaly detection error; deterministic local detector active';
+        }
+      })
+      .finally(() => {
+        if (this.activeAnomalyToken === token) {
+          this.activeAnomalyToken = null;
+          this.activeAnomalyRequestId = null;
+        }
+      });
+  }
+
+  /**
+   * Validates incoming Stage 7.2 backend anomaly snapshots strictly against schemaVersion,
+   * epoch, strategyVersion, requestId, duplicate IDs, and 0..5s staleness bounds.
+   */
+  public applyValidatedBackendAnomalyResponse(
+    res: CorridorAnomalySnapshot,
+    dispatchSimSec: number,
+    expectedEpoch: number = this.corridorEpoch,
+    expectedStrategyVersion: number = this.corridorStrategyVersion,
+    expectedRequestId?: string
+  ): boolean {
+    if (!res || typeof res !== 'object') return false;
+
+    const bumpStale = () => {
+      if (this.latestAnomalySnapshot) {
+        this.latestAnomalySnapshot.staleRejections += 1;
+      }
+    };
+
+    if (res.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
+      bumpStale();
+      return false;
+    }
+    if (res.simulationEpoch !== this.corridorEpoch || res.simulationEpoch !== expectedEpoch) {
+      bumpStale();
+      return false;
+    }
+    if (
+      res.strategyVersion !== this.corridorStrategyVersion ||
+      res.strategyVersion !== expectedStrategyVersion
+    ) {
+      bumpStale();
+      return false;
+    }
+    if (expectedRequestId && res.requestId !== expectedRequestId) {
+      bumpStale();
+      return false;
+    }
+    if (this.acceptedAnomalyRequestIds.has(res.requestId)) {
+      if (this.latestAnomalySnapshot) {
+        this.latestAnomalySnapshot.duplicateRejections += 1;
+      }
+      return false;
+    }
+
+    const age = this.corridorSecond - dispatchSimSec;
+    if (
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age > 5 ||
+      res.simulationSecond < this.lastAcceptedAnomalySimSec ||
+      res.simulationSecond > this.corridorSecond
+    ) {
+      bumpStale();
+      return false;
+    }
+
+    this.acceptedAnomalyRequestIds.add(res.requestId);
+    if (this.acceptedAnomalyRequestIds.size > 100) {
+      const oldest = this.acceptedAnomalyRequestIds.values().next().value;
+      if (oldest !== undefined) this.acceptedAnomalyRequestIds.delete(oldest);
+    }
+
+    this.lastAcceptedAnomalySimSec = Math.max(this.lastAcceptedAnomalySimSec, res.simulationSecond);
+    const prevStale = this.latestAnomalySnapshot?.staleRejections ?? 0;
+    const prevDup = this.latestAnomalySnapshot?.duplicateRejections ?? 0;
+
+    this.latestAnomalySnapshot = {
+      ...res,
+      source: 'backend',
+      syncStatus: 'synced',
+      lastBackendSyncSimSec: res.simulationSecond,
+      lastAcceptedRequestId: res.requestId,
+      staleRejections: prevStale + (res.staleRejections ?? 0),
+      duplicateRejections: prevDup + (res.duplicateRejections ?? 0),
+      activeAnomalies: [...res.activeAnomalies],
+      recentHistory: [...res.recentHistory],
+      corridorEvents: [...res.corridorEvents],
+      rejectedReasons: [...res.rejectedReasons],
+      lastError: null,
+    };
+    return true;
+  }
+
+  /**
    * Assembles one batched telemetry payload for all corridor intersections and dispatches
    * asynchronously to POST /api/corridor/optimize. Enforces throttling (>= 2s),
    * request token isolation, per-node epoch & strategyVersion checks, and 0..6s staleness bounds.
@@ -2462,6 +2698,13 @@ export class CorridorCoordinator {
     this.lastAcceptedAdvancedPredSimSec = -1;
     this.acceptedAdvancedPredRequestIds.clear();
     this.latestAdvancedPrediction = null;
+    this.activeAnomalyToken = null;
+    this.activeAnomalyRequestId = null;
+    this.lastAnomalyDispatchSimSec = -10;
+    this.lastAcceptedAnomalySimSec = -1;
+    this.acceptedAnomalyRequestIds.clear();
+    this.latestAnomalySnapshot = null;
+    this.anomalyManager.reset(this.corridorEpoch);
     this.backendEmergencyStatus = {
       syncStatus: 'fallback_local',
       lastSyncSimSec: null,
@@ -2484,6 +2727,7 @@ export class CorridorCoordinator {
     backendClient.invalidateCorridorOptimizationRequest();
     void backendClient.resetEmergencyBackend(this.corridorEpoch);
     void backendClient.resetAdvancedPredictionBackend(this.corridorEpoch);
+    void backendClient.resetAnomalyBackend(this.corridorEpoch);
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -2552,6 +2796,22 @@ export class CorridorCoordinator {
       staleNodeIds: [...snap.staleNodeIds],
       missingNodeIds: [...snap.missingNodeIds],
       nodePredictions: { ...snap.nodePredictions },
+    };
+  }
+
+  public getAnomalySnapshot(): CorridorAnomalySnapshot {
+    if (!this.latestAnomalySnapshot) {
+      const req = this.buildAnomalyEvaluationRequest();
+      this.updateLocalAnomalies(req);
+    }
+    const snap = this.latestAnomalySnapshot!;
+    return {
+      ...snap,
+      severityDistribution: { ...snap.severityDistribution },
+      activeAnomalies: [...snap.activeAnomalies],
+      recentHistory: [...snap.recentHistory],
+      corridorEvents: [...snap.corridorEvents],
+      rejectedReasons: [...snap.rejectedReasons],
     };
   }
 
@@ -2633,9 +2893,16 @@ export class CorridorCoordinator {
         this.latestAdvancedPrediction.syncStatus = 'fallback_local';
         this.latestAdvancedPrediction.source = 'local';
       }
+      this.activeAnomalyToken = null;
+      this.activeAnomalyRequestId = null;
+      if (this.latestAnomalySnapshot) {
+        this.latestAnomalySnapshot.syncStatus = 'fallback_local';
+        this.latestAnomalySnapshot.source = 'local';
+      }
       backendClient.invalidateCorridorOptimizationRequest();
       backendClient.invalidateEmergencyRequests();
       backendClient.invalidateAdvancedPredictionRequests();
+      backendClient.invalidateAnomalyRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -2678,10 +2945,14 @@ export class CorridorCoordinator {
     this.activeAdvancedPredToken = null;
     this.activeAdvancedPredRequestId = null;
     this.lastAdvancedPredDispatchSimSec = -10;
+    this.activeAnomalyToken = null;
+    this.activeAnomalyRequestId = null;
+    this.lastAnomalyDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
     backendClient.invalidateCorridorOptimizationRequest();
     backendClient.invalidateEmergencyRequests();
     backendClient.invalidateAdvancedPredictionRequests();
+    backendClient.invalidateAnomalyRequests();
 
     this.orderedNodeIds.forEach((id) => {
       this.controllers.get(id)?.setStrategy(nextStrategy);
@@ -2713,9 +2984,13 @@ export class CorridorCoordinator {
     this.activeAdvancedPredToken = null;
     this.activeAdvancedPredRequestId = null;
     this.lastAdvancedPredDispatchSimSec = -10;
+    this.activeAnomalyToken = null;
+    this.activeAnomalyRequestId = null;
+    this.lastAnomalyDispatchSimSec = -10;
     backendClient.invalidateCorridorOptimizationRequest();
     backendClient.invalidateEmergencyRequests();
     backendClient.invalidateAdvancedPredictionRequests();
+    backendClient.invalidateAnomalyRequests();
     return true;
   }
 
@@ -2917,6 +3192,7 @@ export class CorridorCoordinator {
       corridorDiagnostics: [...this.corridorDiagnostics],
       forecastSummary,
       advancedPrediction: this.getAdvancedPredictionSnapshot(),
+      anomalySnapshot: this.getAnomalySnapshot(),
       optimizationStrategy: this.strategy,
       nodeStrategies: this.getCorridorStrategies(),
       communication: this.getCommunicationSnapshot(),

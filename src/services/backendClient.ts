@@ -1,12 +1,14 @@
 import {
   AdvancedCorridorPredictionRequest,
   AdvancedCorridorPredictionResponse,
+  AnomalyEvaluationRequest,
   BackendEmergencyPriorityAdvisory,
   BackendEmergencySyncRequest,
   BackendEmergencySyncResponse,
   BackendEmergencyTelemetryEnvelope,
   CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
+  CorridorAnomalySnapshot,
   CorridorForecastSummary,
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
@@ -96,6 +98,8 @@ class BackendClient {
   private activeEmergencySyncAbort: AbortController | null = null;
   private activeAdvancedPredToken: number | null = null;
   private activeAdvancedPredAbort: AbortController | null = null;
+  private activeAnomalyEvalToken: number | null = null;
+  private activeAnomalyEvalAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
 
@@ -193,6 +197,19 @@ class BackendClient {
 
   hasAdvancedPredictionInFlight(): boolean {
     return this.activeAdvancedPredToken !== null;
+  }
+
+  invalidateAnomalyRequests(): void {
+    const prev = this.activeAnomalyEvalAbort;
+    this.activeAnomalyEvalToken = null;
+    this.activeAnomalyEvalAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  hasAnomalyEvalInFlight(): boolean {
+    return this.activeAnomalyEvalToken !== null;
   }
 
   /**
@@ -914,6 +931,104 @@ class BackendClient {
       const controller = new AbortController();
       await this.fetchWithTimeoutOrAbort(
         `${this.baseUrl}/api/corridor/predict/advanced/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
+        { method: 'POST', headers: { Accept: 'application/json' } },
+        1000,
+        controller
+      );
+    } catch {
+      // Backend reset failure never affects local simulation
+    }
+  }
+
+  /**
+   * Stage 7.2 Intelligent Traffic Anomaly Detection backend client.
+   * Token-guarded against stale epochs, strategy versions, and concurrent races;
+   * advisory only with deterministic local fallback when offline.
+   */
+  async evaluateTrafficAnomalies(
+    req: AnomalyEvaluationRequest
+  ): Promise<CorridorAnomalySnapshot | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.activeAnomalyEvalToken !== null) {
+      return null;
+    }
+
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeAnomalyEvalToken = token;
+    this.activeAnomalyEvalAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/anomalies/evaluate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(req),
+        },
+        1500,
+        controller
+      );
+
+      if (this.activeAnomalyEvalToken !== token) {
+        return null;
+      }
+      if (!res.ok) {
+        if (res.status >= 500) {
+          this.isAvailable = false;
+          this.lastChecked = Date.now();
+        }
+        return null;
+      }
+
+      const data = await res.json();
+      if (this.activeAnomalyEvalToken !== token) {
+        return null;
+      }
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION ||
+        data.simulationEpoch !== req.simulationEpoch ||
+        data.strategyVersion !== req.strategyVersion ||
+        data.requestId !== req.requestId ||
+        typeof data.simulationSecond !== 'number' ||
+        data.simulationSecond > req.simulationSecond ||
+        !Array.isArray(data.activeAnomalies)
+      ) {
+        return null;
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...(data as CorridorAnomalySnapshot),
+        source: 'backend',
+        syncStatus: 'synced',
+      };
+    } catch {
+      if (this.activeAnomalyEvalToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
+      return null;
+    } finally {
+      if (this.activeAnomalyEvalToken === token) {
+        this.activeAnomalyEvalToken = null;
+        this.activeAnomalyEvalAbort = null;
+      }
+    }
+  }
+
+  async resetAnomalyBackend(simulationEpoch: number = 0): Promise<void> {
+    this.invalidateAnomalyRequests();
+    if (!this.isAvailable) return;
+    try {
+      const controller = new AbortController();
+      await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/anomalies/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
         { method: 'POST', headers: { Accept: 'application/json' } },
         1000,
         controller

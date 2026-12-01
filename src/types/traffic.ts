@@ -354,6 +354,7 @@ export interface CorridorState {
   corridorDiagnostics?: AIActivityLogEntry[];
   forecastSummary?: CorridorForecastSummary | null;
   advancedPrediction?: AdvancedCorridorPredictionSnapshot | null;
+  anomalySnapshot?: CorridorAnomalySnapshot | null;
   optimizationStrategy?: OptimizationStrategy;
   nodeStrategies?: Record<string, OptimizationStrategy>;
   communication?: CorridorCommunicationSnapshot | null;
@@ -1164,5 +1165,104 @@ export interface AdvancedCorridorPredictionSnapshot {
   averageConfidence: number;
   highestRiskIntersectionId: string | null;
   nodePredictions: Record<string, AdvancedIntersectionPrediction>;
+  lastError: string | null;
+}
+
+// Stage 7.2: Intelligent Traffic Anomaly Detection Contracts
+
+export type AnomalyCategory =
+  | 'TRAFFIC_SURGE'
+  | 'ABNORMAL_QUEUE_GROWTH'
+  | 'LOW_DISCHARGE_RATE'
+  | 'UNEXPECTED_WAIT_TIME'
+  | 'DENSITY_SPIKE'
+  | 'SPILLBACK_RISK'
+  | 'TELEMETRY_STALE'
+  | 'COMMUNICATION_FAILURE'
+  | 'UNEXPECTED_FLOW_DROP';
+
+export type AnomalySeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export type AnomalyLifecycleStatus = 'DETECTED' | 'ACTIVE' | 'RESOLVING' | 'RESOLVED';
+
+export type CorridorAnomalyPattern =
+  | 'CASCADE_SURGE_PROPAGATION'
+  | 'UPSTREAM_SPILLBACK_BACKPRESSURE'
+  | 'CORRIDOR_FLOW_COLLAPSE'
+  | 'CORRIDOR_TELEMETRY_OUTAGE';
+
+export interface DetectedTrafficAnomaly {
+  anomalyId: string;
+  intersectionId: string;
+  category: AnomalyCategory;
+  severity: AnomalySeverity;
+  detectedAtSimSec: number;
+  lastUpdatedSimSec: number;
+  resolvedAtSimSec: number | null;
+  measuredValue: number;
+  expectedValue: number;
+  deviationMagnitude: number;
+  unit: string;
+  confidence: number;
+  explanation: string;
+  lifecycleStatus: AnomalyLifecycleStatus;
+  consecutiveTicks: number;
+  cleanTicks: number;
+  suppressedDuplicates: number;
+  suppressedReason?: string | null;
+}
+
+export interface CorridorCorrelatedAnomaly {
+  corridorEventId: string;
+  pattern: CorridorAnomalyPattern;
+  severity: AnomalySeverity;
+  affectedIntersectionIds: string[];
+  relatedAnomalyIds: string[];
+  detectedAtSimSec: number;
+  confidence: number;
+  explanation: string;
+}
+
+export interface AnomalyNodeEvaluationInput {
+  nodeInput: AdvancedCorridorPredictionNodeInput;
+  arrivalRateLevel: SimulationConfig['arrivalRateLevel'];
+  activePhase: SignalState;
+  phaseTimeElapsed: number;
+  minGreenTime: number;
+  predictedQueue60s: number;
+  predictedSpillbackRisk: SpillbackRiskLevel;
+}
+
+export interface AnomalyEvaluationRequest {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  nodes: AnomalyNodeEvaluationInput[];
+}
+
+export type AnomalySyncStatus = 'synced' | 'syncing' | 'offline' | 'fallback_local';
+
+export interface CorridorAnomalySnapshot {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  authoritativeAuthority: 'advisory_only';
+  source: 'local' | 'backend';
+  syncStatus: AnomalySyncStatus;
+  lastBackendSyncSimSec: number | null;
+  lastAcceptedRequestId: string | null;
+  staleRejections: number;
+  duplicateRejections: number;
+  suppressedFalsePositivesCount: number;
+  activeCount: number;
+  severityDistribution: Record<AnomalySeverity, number>;
+  activeAnomalies: DetectedTrafficAnomaly[];
+  recentHistory: DetectedTrafficAnomaly[];
+  corridorEvents: CorridorCorrelatedAnomaly[];
+  rejectedReasons: string[];
   lastError: string | null;
 }
