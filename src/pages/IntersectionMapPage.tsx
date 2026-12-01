@@ -6,6 +6,7 @@ import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView'
 import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
 import { DownstreamCongestionPanel } from '../components/corridor/DownstreamCongestionPanel';
+import { EmergencyTrackingPanel } from '../components/corridor/EmergencyTrackingPanel';
 import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
 import { GreenWaveSyncPanel } from '../components/corridor/GreenWaveSyncPanel';
 import { StrategySelectorPanel } from '../components/corridor/StrategySelectorPanel';
@@ -162,6 +163,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Stage 5.4 Downstream Congestion & Spillback-Aware Capacity Panel */}
       <DownstreamCongestionPanel />
+
+      {/* Stage 6.1 Observational Emergency Vehicle Detection & Tracking Panel */}
+      <EmergencyTrackingPanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

@@ -12,6 +12,8 @@ import {
   GreenWaveConfig,
   InteriorDemandMode,
   IntersectionData,
+  OperatorEmergencyDispatchResult,
+  OperatorEmergencyRequestInput,
   OptimizationDecision,
   OptimizationStrategy,
   SimulationConfig,
@@ -65,6 +67,7 @@ export interface TrafficContextType {
   triggerCorridorEmergency: (intersectionId: string, direction: Direction) => void;
   clearCorridorEmergency: (intersectionId: string) => void;
   forceCorridorNodeTransition: (intersectionId: string, phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
+  submitOperatorEmergencyRequest: (input: OperatorEmergencyRequestInput) => OperatorEmergencyDispatchResult;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
@@ -327,6 +330,14 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncStateFromEngines(false);
   };
 
+  const submitOperatorEmergencyRequest = (
+    input: OperatorEmergencyRequestInput
+  ): OperatorEmergencyDispatchResult => {
+    const result = corridor.submitOperatorEmergencyRequest(input);
+    syncStateFromEngines(false);
+    return result;
+  };
+
   // Initial backend check and state sync + clean timer teardown
   useEffect(() => {
     checkBackendConnection();
@@ -383,6 +394,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         triggerCorridorEmergency,
         clearCorridorEmergency,
         forceCorridorNodeTransition,
+        submitOperatorEmergencyRequest,
       }}
     >
       {children}

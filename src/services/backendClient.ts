@@ -1,8 +1,15 @@
 import {
+  BackendEmergencyPriorityAdvisory,
+  BackendEmergencySyncRequest,
+  BackendEmergencySyncResponse,
+  BackendEmergencyTelemetryEnvelope,
+  CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
   CorridorForecastSummary,
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
+  Direction,
+  EmergencyVehicleCategory,
   IntersectionOptimizationDecision,
   OptimizationStrategy,
   PredictiveOptimizationContext,
@@ -83,6 +90,8 @@ class BackendClient {
   private activeOptAbort: AbortController | null = null;
   private activeCorridorOptToken: number | null = null;
   private activeCorridorOptAbort: AbortController | null = null;
+  private activeEmergencySyncToken: number | null = null;
+  private activeEmergencySyncAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
 
@@ -154,6 +163,19 @@ class BackendClient {
     if (prev) {
       prev.abort();
     }
+  }
+
+  invalidateEmergencyRequests(): void {
+    const prev = this.activeEmergencySyncAbort;
+    this.activeEmergencySyncToken = null;
+    this.activeEmergencySyncAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  hasEmergencySyncInFlight(): boolean {
+    return this.activeEmergencySyncToken !== null;
   }
 
   /**
@@ -562,6 +584,211 @@ class BackendClient {
       return null;
     } finally {
       this.isCorridorPredictionInFlight = false;
+    }
+  }
+
+  private isValidEmergencyAdvisory(entry: unknown): entry is BackendEmergencyPriorityAdvisory {
+    if (!entry || typeof entry !== 'object') return false;
+    const a = entry as Partial<BackendEmergencyPriorityAdvisory>;
+    return (
+      typeof a.requestId === 'string' &&
+      a.requestId.length > 0 &&
+      typeof a.vehicleId === 'string' &&
+      a.vehicleId.length > 0 &&
+      (a.category === 'ambulance' || a.category === 'fire_truck' || a.category === 'police') &&
+      typeof a.targetIntersectionId === 'string' &&
+      a.targetIntersectionId.length > 0 &&
+      (a.requestedAxis === 'NORTH_SOUTH' || a.requestedAxis === 'EAST_WEST') &&
+      (a.recommendedPhase === 'NORTH_SOUTH' || a.recommendedPhase === 'EAST_WEST') &&
+      typeof a.priorityScore === 'number' &&
+      Number.isFinite(a.priorityScore) &&
+      typeof a.safetyValidated === 'boolean'
+    );
+  }
+
+  /**
+   * Synchronizes Stage 6.3 emergency tracking & priority advisories with FastAPI backend.
+   * Token-guarded against stale epochs, requestId mismatches, and concurrent requests.
+   */
+  async requestEmergencySync(req: BackendEmergencySyncRequest): Promise<BackendEmergencySyncResponse | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.activeEmergencySyncToken !== null) {
+      return null;
+    }
+
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeEmergencySyncToken = token;
+    this.activeEmergencySyncAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/emergency/sync`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(req),
+        },
+        1500,
+        controller
+      );
+
+      if (this.activeEmergencySyncToken !== token) {
+        return null;
+      }
+      if (!res.ok) {
+        if (res.status >= 500) {
+          this.isAvailable = false;
+          this.lastChecked = Date.now();
+        }
+        return null;
+      }
+
+      const data = await res.json();
+      if (this.activeEmergencySyncToken !== token) {
+        return null;
+      }
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION ||
+        data.simulationEpoch !== req.simulationEpoch ||
+        data.strategyVersion !== req.strategyVersion ||
+        data.requestId !== req.requestId ||
+        typeof data.simulationSecond !== 'number' ||
+        data.simulationSecond > req.simulationSecond ||
+        !data.advisoriesByIntersection ||
+        typeof data.advisoriesByIntersection !== 'object'
+      ) {
+        return null;
+      }
+
+      const validatedAdvisories: Record<string, BackendEmergencyPriorityAdvisory> = {};
+      for (const [nodeId, raw] of Object.entries(data.advisoriesByIntersection)) {
+        if (
+          this.isValidEmergencyAdvisory(raw) &&
+          raw.targetIntersectionId === nodeId &&
+          raw.requestId === req.requestId
+        ) {
+          validatedAdvisories[nodeId] = raw;
+        }
+      }
+
+      const validatedActive = Array.isArray(data.activeRequests)
+        ? data.activeRequests.filter((r: unknown) => this.isValidEmergencyAdvisory(r))
+        : [];
+      const validatedRecent = Array.isArray(data.recentRequests)
+        ? data.recentRequests.filter((r: unknown) => this.isValidEmergencyAdvisory(r))
+        : [];
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+
+      return {
+        ...(data as BackendEmergencySyncResponse),
+        advisoriesByIntersection: validatedAdvisories,
+        activeRequests: validatedActive,
+        recentRequests: validatedRecent,
+      };
+    } catch {
+      if (this.activeEmergencySyncToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
+      return null;
+    } finally {
+      if (this.activeEmergencySyncToken === token) {
+        this.activeEmergencySyncToken = null;
+        this.activeEmergencySyncAbort = null;
+      }
+    }
+  }
+
+  async submitEmergencyTelemetry(
+    payload: BackendEmergencyTelemetryEnvelope
+  ): Promise<{ accepted: boolean; rejectionReason: string | null } | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    try {
+      const controller = new AbortController();
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/emergency/telemetry`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        1200,
+        controller
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      return {
+        accepted: Boolean(data?.accepted),
+        rejectionReason: data?.rejectionReason ?? null,
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    }
+  }
+
+  async submitOperatorEmergencyRequest(payload: {
+    schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+    simulationEpoch: number;
+    simulationSecond: number;
+    requestId: string;
+    vehicleId: string;
+    category: EmergencyVehicleCategory;
+    intersectionId: string;
+    travelDirection: Direction;
+    intendedNextIntersectionId: string | null;
+  }): Promise<{ accepted: boolean; rejectionReason: string | null } | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    try {
+      const controller = new AbortController();
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/emergency/operator`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        1200,
+        controller
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      return {
+        accepted: Boolean(data?.accepted),
+        rejectionReason: data?.rejectionReason ?? null,
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    }
+  }
+
+  async resetEmergencyBackend(simulationEpoch: number = 0): Promise<void> {
+    this.invalidateEmergencyRequests();
+    if (!this.isAvailable) return;
+    try {
+      const controller = new AbortController();
+      await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/emergency/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
+        { method: 'POST', headers: { Accept: 'application/json' } },
+        1000,
+        controller
+      );
+    } catch {
+      // Backend reset failure never affects local simulation
     }
   }
 }

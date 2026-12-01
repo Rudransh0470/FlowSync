@@ -1,10 +1,16 @@
 import {
   AIActivityLogEntry,
+  BackendEmergencyStatusSnapshot,
+  BackendEmergencySyncRequest,
+  BackendEmergencySyncResponse,
   CORRIDOR_BROADCAST_TARGET,
+  CORRIDOR_MESSAGE_SCHEMA_VERSION,
   CongestionForecast,
   CongestionStatus,
   CorridorCommunicationSnapshot,
   CorridorDemandPolicy,
+  CorridorEmergencyPrioritySnapshot,
+  CorridorEmergencyTrackingSnapshot,
   CorridorForecastSummary,
   CorridorGreenWaveSyncSummary,
   CorridorLinkState,
@@ -17,16 +23,21 @@ import {
   CorridorTransitRecord,
   Direction,
   DownstreamLinkCapacityEstimate,
+  EmergencyPreemptionConfig,
+  EmergencyTrackingConfig,
   ForecastRiskLevel,
   GreenWaveConfig,
   InteriorDemandMode,
   InternalVehicleRecord,
   IntersectionControllerState,
+  OperatorEmergencyDispatchResult,
+  OperatorEmergencyRequestInput,
   OptimizationDecision,
   OptimizationStrategy,
   PlatoonDetectionConfig,
   SimulationConfig,
   SpillbackConfig,
+  TrackedEmergencyVehicle,
   TrackedPlatoon,
 } from '../types/traffic';
 import { backendClient, BackendPredictionRequest } from '../services/backendClient';
@@ -40,6 +51,11 @@ import {
   DestinationCoordinationContext,
   GreenWaveCoordinator,
 } from './greenWaveCoordinator';
+import {
+  CorridorEmergencyPriorityManager,
+  EmergencyIntersectionContext,
+} from './emergencyPreemption';
+import { CorridorEmergencyTracker } from './emergencyTracker';
 import { CorridorPlatoonTracker } from './platoonTracker';
 import { CorridorSpillbackMonitor } from './spillbackProtection';
 import { maxRiskLevel } from './predictionEngine';
@@ -74,6 +90,9 @@ export interface CorridorCoordinatorOptions {
   platoonConfig?: Partial<PlatoonDetectionConfig>;
   spillbackConfig?: Partial<SpillbackConfig>;
   enableSpillbackProtection?: boolean;
+  emergencyTrackingConfig?: Partial<EmergencyTrackingConfig>;
+  emergencyPreemptionConfig?: Partial<EmergencyPreemptionConfig>;
+  enableCorridorEmergencyPreemption?: boolean;
 }
 
 export interface DetectedPlatoon {
@@ -161,12 +180,34 @@ export class CorridorCoordinator {
   public useBackendOptimizer: boolean = true;
   public activeOptimizerSource: 'local' | 'backend' = 'local';
   private strategy: OptimizationStrategy = 'webster';
+  private corridorStrategyVersion: number = 0;
   private corridorRequestSequence: number = 0;
   private activeCorridorRequestToken: number | null = null;
   private lastAcceptedCorridorDispatchSimSec: number = -1;
   private lastCorridorDispatchSimSec: number = -10;
   private isCorridorPredictionCallPending: boolean = false;
   private lastCorridorPredictionSimSec: number = -10;
+  // Stage 6.3 Backend Emergency Synchronization State
+  private emergencySyncSequence: number = 0;
+  private activeEmergencySyncToken: number | null = null;
+  private activeEmergencySyncRequestId: string | null = null;
+  private lastEmergencySyncDispatchSimSec: number = -10;
+  private lastAcceptedEmergencySyncSimSec: number = -1;
+  private acceptedEmergencySyncRequestIds: Set<string> = new Set();
+  private backendEmergencyStatus: BackendEmergencyStatusSnapshot = {
+    syncStatus: 'fallback_local',
+    lastSyncSimSec: null,
+    lastSyncEpoch: null,
+    lastAcceptedRequestId: null,
+    staleRejections: 0,
+    duplicateRejections: 0,
+    acceptedTelemetryCount: 0,
+    rejectedTelemetryCount: 0,
+    advisoriesByIntersection: {},
+    backendActiveRequests: [],
+    backendRecentRequests: [],
+    lastError: null,
+  };
   private diagnosticSequence: number = 0;
   public corridorDiagnostics: AIActivityLogEntry[] = [];
 
@@ -181,6 +222,9 @@ export class CorridorCoordinator {
   private readonly communicationService: CorridorMessageTransport;
   private readonly commSequenceByNode: Map<string, number> = new Map();
   private readonly platoonTracker: CorridorPlatoonTracker;
+  private readonly emergencyTracker: CorridorEmergencyTracker;
+  private readonly emergencyPriorityManager: CorridorEmergencyPriorityManager;
+  private readonly enableCorridorEmergencyPreemption: boolean;
   private readonly greenWaveCoordinator: GreenWaveCoordinator = new GreenWaveCoordinator();
   private readonly spillbackMonitor: CorridorSpillbackMonitor;
   private readonly enableSpillbackProtection: boolean;
@@ -317,7 +361,19 @@ export class CorridorCoordinator {
       });
     this.orderedNodeIds.forEach((id) => this.commSequenceByNode.set(id, 0));
     this.platoonTracker = new CorridorPlatoonTracker(options.platoonConfig);
+    this.emergencyTracker = new CorridorEmergencyTracker({
+      intersectionIds: this.orderedNodeIds,
+      routeEdges: this.links.map((l) => ({
+        linkId: l.config.id,
+        fromIntersectionId: l.config.fromIntersectionId,
+        toIntersectionId: l.config.toIntersectionId,
+        direction: l.config.fromDepartureDirection,
+      })),
+      config: options.emergencyTrackingConfig,
+    });
     this.enableSpillbackProtection = options.enableSpillbackProtection ?? true;
+    this.enableCorridorEmergencyPreemption = options.enableCorridorEmergencyPreemption ?? true;
+    this.emergencyPriorityManager = new CorridorEmergencyPriorityManager(options.emergencyPreemptionConfig);
     this.spillbackMonitor = new CorridorSpillbackMonitor({
       spillbackBlockOccupancyPct: this.greenWaveConfig.spillbackDensityThreshold,
       ...options.spillbackConfig,
@@ -533,14 +589,21 @@ export class CorridorCoordinator {
     // 3.25 Detect & track vehicle platoons from real transit buffers (strictly observational)
     const newlyDetectedPlatoons = this.updatePlatoonTracking(t);
 
+    // 3.35 Stage 6.1 Informational Emergency Vehicle Detection & Tracking (strictly read-only)
+    const emergencyTransitions = this.updateEmergencyTracking(t);
+
     // 3.5 Publish informational intersection-to-intersection telemetry (strictly read-only to signal state)
-    this.publishCorridorTelemetry(t, newlyDetectedPlatoons);
+    this.publishCorridorTelemetry(t, newlyDetectedPlatoons, emergencyTransitions);
+
+    // 3.6 Stage 6.2 Controlled Corridor Emergency Preemption & Safe Recovery
+    this.synchronizeEmergencyPriorityCorridor(t);
 
     // 3.75 Stage 5.3 Intelligent Green-Wave Synchronization via Stage 5.1/5.2 telemetry
     this.synchronizeGreenWaveCorridor(t);
 
-    // 4. Batched non-blocking congestion prediction refresh (keeps local deterministic fallback when offline)
+    // 4. Batched non-blocking congestion prediction & Stage 6.3 emergency sync (keeps deterministic local authority when offline)
     this.dispatchAsyncCorridorPrediction(approachingByDest);
+    this.dispatchAsyncBackendEmergencySync();
 
     return this.getCorridorState();
   }
@@ -562,6 +625,51 @@ export class CorridorCoordinator {
     }
   }
 
+  private updateEmergencyTracking(simSec: number): TrackedEmergencyVehicle[] {
+    try {
+      const directions: Direction[] = ['north', 'south', 'east', 'west'];
+      const queuesByIntersection: Array<{
+        intersectionId: string;
+        direction: Direction;
+        records: InternalVehicleRecord[];
+        intendedNextIntersectionId: string | null;
+        linkId: string | null;
+      }> = [];
+
+      this.orderedNodeIds.forEach((nodeId) => {
+        const ctrl = this.controllers.get(nodeId);
+        if (!ctrl) return;
+        directions.forEach((dir) => {
+          const outLink = this.outgoingLinkIndex.get(this.makeRouteKey(nodeId, dir));
+          queuesByIntersection.push({
+            intersectionId: nodeId,
+            direction: dir,
+            records: ctrl.getQueueSnapshot(dir, 'adaptive'),
+            intendedNextIntersectionId: outLink ? outLink.config.toIntersectionId : null,
+            linkId: outLink ? outLink.config.id : null,
+          });
+        });
+      });
+
+      const inTransitByLink = this.links.map((link) => ({
+        linkId: link.config.id,
+        fromIntersectionId: link.config.fromIntersectionId,
+        toIntersectionId: link.config.toIntersectionId,
+        direction: link.config.fromDepartureDirection,
+        records: link.adaptiveInTransit,
+        deliveredIds: link.deliveredAdaptiveIds,
+      }));
+
+      return this.emergencyTracker.syncFromCorridorState({
+        simulationSecond: simSec,
+        queuesByIntersection,
+        inTransitByLink,
+      });
+    } catch {
+      return [];
+    }
+  }
+
   private nextCommSequence(intersectionId: string): number {
     const next = (this.commSequenceByNode.get(intersectionId) ?? 0) + 1;
     this.commSequenceByNode.set(intersectionId, next);
@@ -572,7 +680,11 @@ export class CorridorCoordinator {
    * Publishes existing controller telemetry into the corridor communication service.
    * Informational only in Stage 5.1: must never throw, block simulation, or alter signal control.
    */
-  private publishCorridorTelemetry(simSec: number, newlyDetectedPlatoons: TrackedPlatoon[] = []): void {
+  private publishCorridorTelemetry(
+    simSec: number,
+    newlyDetectedPlatoons: TrackedPlatoon[] = [],
+    emergencyTransitions: TrackedEmergencyVehicle[] = []
+  ): void {
     try {
       this.orderedNodeIds.forEach((id) => {
         const ctrl = this.controllers.get(id);
@@ -749,9 +861,121 @@ export class CorridorCoordinator {
           simSec
         );
       });
+
+      // Publish Stage 6.1 versioned EMERGENCY_TELEMETRY on lifecycle updates (informational only)
+      emergencyTransitions.forEach((em) => {
+        this.communicationService.publish(
+          createCorridorMessage({
+            sourceIntersectionId: em.currentIntersectionId,
+            destination: CORRIDOR_BROADCAST_TARGET,
+            messageType: 'EMERGENCY_TELEMETRY',
+            simulationSecond: simSec,
+            sequenceNumber: this.nextCommSequence(em.currentIntersectionId),
+            payload: {
+              schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+              vehicleId: em.vehicleId,
+              category: em.category,
+              currentIntersectionId: em.currentIntersectionId,
+              travelDirection: em.travelDirection,
+              intendedNextIntersectionId: em.intendedNextIntersectionId,
+              detectionTimestampSec: em.detectedAtSecond,
+              lastUpdateTimestampSec: em.lastUpdatedSecond,
+              estimatedArrivalSecond: em.estimatedArrivalSecond,
+              trackingStatus: em.status,
+              simulationSecond: simSec,
+            },
+          }),
+          simSec
+        );
+      });
     } catch {
       // Communication failure must never stop or alter traffic signal control
     }
+  }
+
+  /**
+   * Stage 6.2 Controlled Corridor Emergency Preemption & Recovery.
+   * Evaluates validated emergency tracking data, coordinates downstream signal preparation,
+   * falls back deterministically to local-queue preemption during communication outages,
+   * and restores normal adaptive/predictive optimization cleanly after verified passage/timeout.
+   */
+  private synchronizeEmergencyPriorityCorridor(simSec: number): void {
+    if (!this.enableCorridorEmergencyPreemption) {
+      this.orderedNodeIds.forEach((id) => {
+        const ctrl = this.controllers.get(id);
+        if (ctrl) ctrl.clearCorridorEmergencyPriority(ctrl.simulationEpoch);
+      });
+      return;
+    }
+
+    const commSnapshot = this.communicationService.getHealthSnapshot(simSec);
+    const commHealthy = commSnapshot.metrics.serviceAvailable;
+    const trackingSnap = this.emergencyTracker.getSnapshot(simSec);
+
+    // During communication outage, restrict active emergency requests strictly to local intersection queue records
+    // so stale remote transit announcements cannot initiate or hold cross-node preparation offline.
+    const eligibleVehicles = commHealthy
+      ? trackingSnap.activeVehicles
+      : trackingSnap.activeVehicles
+          .filter((v) => v.sourceType === 'queue' && v.status === 'detected')
+          .map((v) => ({
+            ...v,
+            intendedNextIntersectionId: null,
+          }));
+
+    const intersections = new Map<string, EmergencyIntersectionContext>();
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      const a = ctrl.intersection.approaches;
+      intersections.set(id, {
+        intersectionId: id,
+        currentPhase: ctrl.intersection.currentPhase,
+        phaseTimeElapsed: ctrl.intersection.phaseTimeElapsed,
+        manualEmergencyActive: ctrl.intersection.emergencyActive,
+        queuesByDirection: {
+          north: a.north.vehicleCount,
+          south: a.south.vehicleCount,
+          east: a.east.vehicleCount,
+          west: a.west.vehicleCount,
+        },
+        maxWaitByAxis: {
+          NORTH_SOUTH: Math.max(a.north.currentWaitTime, a.south.currentWaitTime),
+          EAST_WEST: Math.max(a.east.currentWaitTime, a.west.currentWaitTime),
+        },
+        config: ctrl.config,
+      });
+    });
+
+    const result = this.emergencyPriorityManager.evaluateCorridor({
+      currentSecond: simSec,
+      trackedVehicles: eligibleVehicles,
+      recentVehicles: trackingSnap.recentVehicles,
+      intersections,
+    });
+
+    const grantByTarget = new Map(result.grants.map((g) => [g.targetIntersectionId, g]));
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      const grant = grantByTarget.get(id);
+      if (grant) {
+        ctrl.applyCorridorEmergencyPriority(
+          {
+            requestId: grant.requestId,
+            vehicleId: grant.vehicleId,
+            category: grant.category,
+            targetAxis: grant.targetAxis,
+            etaSecond: grant.etaSecond,
+            expiresAtSimSec: grant.expiresAtSimSec,
+            reason: grant.reason,
+          },
+          ctrl.simulationEpoch
+        );
+      } else {
+        ctrl.clearCorridorEmergencyPriority(ctrl.simulationEpoch);
+      }
+    });
   }
 
   /**
@@ -868,7 +1092,10 @@ export class CorridorCoordinator {
           if (!needsHold) return;
 
           const originCtrl = this.controllers.get(link.config.fromIntersectionId);
-          if (!originCtrl || originCtrl.getStrategy() === 'fixed' || originCtrl.intersection.emergencyActive) {
+          const epAxes = this.emergencyPriorityManager.getSnapshot(simSec).activeTargetAxesByIntersection;
+          const originUnderStage62Emergency =
+            this.enableCorridorEmergencyPreemption && epAxes[link.config.fromIntersectionId] !== null && epAxes[link.config.fromIntersectionId] !== undefined;
+          if (!originCtrl || originCtrl.getStrategy() === 'fixed' || originCtrl.intersection.emergencyActive || originUnderStage62Emergency) {
             return;
           }
 
@@ -1057,6 +1284,290 @@ export class CorridorCoordinator {
       .finally(() => {
         this.isCorridorPredictionCallPending = false;
       });
+  }
+
+  /**
+   * Stage 6.3 Non-Blocking Backend Emergency Priority Synchronization.
+   * Synchronizes versioned emergency telemetry and validates backend advisories strictly
+   * against epoch, strategyVersion, requestId, and freshness bounds without transferring
+   * final safety authority away from the local corridor coordinator.
+   */
+  private dispatchAsyncBackendEmergencySync(): void {
+    if (!this.useBackendOptimizer || !this.enableCorridorEmergencyPreemption) {
+      this.backendEmergencyStatus.syncStatus = 'fallback_local';
+      return;
+    }
+
+    const activeTracking = this.emergencyTracker.getSnapshot(this.corridorSecond).activeVehicles;
+    const interval = activeTracking.length > 0 ? 1 : 3;
+    if (this.corridorSecond - this.lastEmergencySyncDispatchSimSec < interval) {
+      return;
+    }
+    if (this.activeEmergencySyncToken !== null || backendClient.hasEmergencySyncInFlight()) {
+      return;
+    }
+
+    const requestEpoch = this.corridorEpoch;
+    const requestStrategyVersion = this.corridorStrategyVersion;
+    const dispatchSimSec = this.corridorSecond;
+    const token = ++this.emergencySyncSequence;
+    const requestId = `esync-e${requestEpoch}-v${requestStrategyVersion}-t${dispatchSimSec}-s${token}`;
+
+    this.lastEmergencySyncDispatchSimSec = dispatchSimSec;
+    this.activeEmergencySyncToken = token;
+    this.activeEmergencySyncRequestId = requestId;
+    this.backendEmergencyStatus.syncStatus = 'syncing';
+
+    const syncReq: BackendEmergencySyncRequest = {
+      schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+      simulationEpoch: requestEpoch,
+      simulationSecond: dispatchSimSec,
+      strategyVersion: requestStrategyVersion,
+      requestId,
+      telemetry: activeTracking.map((v) => ({
+        schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+        simulationEpoch: requestEpoch,
+        simulationSecond: dispatchSimSec,
+        requestId,
+        vehicleId: v.vehicleId,
+        category: v.category,
+        categorySource: v.categorySource,
+        currentIntersectionId: v.currentIntersectionId,
+        travelDirection: v.travelDirection,
+        intendedNextIntersectionId: v.intendedNextIntersectionId,
+        detectionTimestampSec: v.detectedAtSecond,
+        lastUpdateTimestampSec: v.lastUpdatedSecond,
+        estimatedArrivalSecond: v.estimatedArrivalSecond,
+        trackingStatus: v.status,
+        sequenceNumber: v.sequenceNumber,
+      })),
+      intersections: this.orderedNodeIds
+        .map((id) => {
+          const ctrl = this.controllers.get(id);
+          if (!ctrl) return null;
+          const a = ctrl.intersection.approaches;
+          return {
+            intersectionId: id,
+            currentPhase: ctrl.intersection.currentPhase,
+            phaseTimeElapsed: ctrl.intersection.phaseTimeElapsed,
+            minGreen: ctrl.config.minGreenTime,
+            maxGreen: ctrl.config.maxGreenTime,
+            starvationThreshold: ctrl.config.starvationThreshold,
+            nsMaxWaitTime: Math.max(a.north.currentWaitTime, a.south.currentWaitTime),
+            ewMaxWaitTime: Math.max(a.east.currentWaitTime, a.west.currentWaitTime),
+            emergencyDirection: ctrl.intersection.emergencyDirection,
+            strategy: ctrl.getStrategy(),
+            strategyVersion: ctrl.strategyVersion,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null),
+    };
+
+    backendClient
+      .requestEmergencySync(syncReq)
+      .then((res) => {
+        if (
+          this.corridorEpoch !== requestEpoch ||
+          this.activeEmergencySyncToken !== token ||
+          this.activeEmergencySyncRequestId !== requestId
+        ) {
+          return;
+        }
+        if (!res) {
+          this.backendEmergencyStatus.syncStatus = backendClient.getAvailable() ? 'fallback_local' : 'offline';
+          this.backendEmergencyStatus.lastError = backendClient.getAvailable()
+            ? 'Backend emergency sync returned no valid payload; local coordinator active'
+            : 'Backend unreachable; deterministic local emergency control active';
+          return;
+        }
+        this.applyValidatedBackendEmergencySyncResponse(
+          res,
+          dispatchSimSec,
+          requestEpoch,
+          requestStrategyVersion,
+          requestId
+        );
+      })
+      .catch(() => {
+        if (this.corridorEpoch === requestEpoch && this.activeEmergencySyncToken === token) {
+          this.backendEmergencyStatus.syncStatus = 'offline';
+          this.backendEmergencyStatus.lastError = 'Backend emergency sync error; local authority active';
+        }
+      })
+      .finally(() => {
+        if (this.activeEmergencySyncToken === token) {
+          this.activeEmergencySyncToken = null;
+          this.activeEmergencySyncRequestId = null;
+        }
+      });
+  }
+
+  /**
+   * Validates incoming Stage 6.3 backend emergency sync responses strictly against epoch,
+   * strategyVersion, requestId, freshness bounds, and duplicate request guards.
+   * Preserves local CorridorEmergencyPriorityManager + safetyStateMachine authority.
+   */
+  public applyValidatedBackendEmergencySyncResponse(
+    res: BackendEmergencySyncResponse,
+    dispatchSimSec: number,
+    expectedEpoch: number = this.corridorEpoch,
+    expectedStrategyVersion: number = this.corridorStrategyVersion,
+    expectedRequestId?: string
+  ): boolean {
+    if (!res || typeof res !== 'object') {
+      return false;
+    }
+    if (res.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
+      this.backendEmergencyStatus.staleRejections += 1;
+      return false;
+    }
+    if (res.simulationEpoch !== this.corridorEpoch || res.simulationEpoch !== expectedEpoch) {
+      this.backendEmergencyStatus.staleRejections += 1;
+      return false;
+    }
+    if (res.strategyVersion !== this.corridorStrategyVersion || res.strategyVersion !== expectedStrategyVersion) {
+      this.backendEmergencyStatus.staleRejections += 1;
+      return false;
+    }
+    if (expectedRequestId && res.requestId !== expectedRequestId) {
+      this.backendEmergencyStatus.staleRejections += 1;
+      return false;
+    }
+    if (this.acceptedEmergencySyncRequestIds.has(res.requestId)) {
+      this.backendEmergencyStatus.duplicateRejections += 1;
+      return false;
+    }
+    const age = this.corridorSecond - dispatchSimSec;
+    if (
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age > 5 ||
+      res.simulationSecond < this.lastAcceptedEmergencySyncSimSec ||
+      res.simulationSecond > this.corridorSecond
+    ) {
+      this.backendEmergencyStatus.staleRejections += 1;
+      return false;
+    }
+
+    this.acceptedEmergencySyncRequestIds.add(res.requestId);
+    if (this.acceptedEmergencySyncRequestIds.size > 100) {
+      const oldest = this.acceptedEmergencySyncRequestIds.values().next().value;
+      if (oldest !== undefined) this.acceptedEmergencySyncRequestIds.delete(oldest);
+    }
+
+    this.lastAcceptedEmergencySyncSimSec = Math.max(this.lastAcceptedEmergencySyncSimSec, res.simulationSecond);
+    this.backendEmergencyStatus = {
+      syncStatus: 'synced',
+      lastSyncSimSec: res.simulationSecond,
+      lastSyncEpoch: res.simulationEpoch,
+      lastAcceptedRequestId: res.requestId,
+      staleRejections: this.backendEmergencyStatus.staleRejections,
+      duplicateRejections: this.backendEmergencyStatus.duplicateRejections,
+      acceptedTelemetryCount: res.acceptedTelemetryCount,
+      rejectedTelemetryCount: res.rejectedTelemetryCount,
+      advisoriesByIntersection: { ...res.advisoriesByIntersection },
+      backendActiveRequests: [...res.activeRequests],
+      backendRecentRequests: [...res.recentRequests],
+      lastError: null,
+    };
+
+    return true;
+  }
+
+  /**
+   * Validates and dispatches a manual Stage 6.3 operator emergency request through
+   * the exact same Stage 6.1/6.2 validation, route checks, safety gates, and mandatory clearances
+   * as an automatically detected emergency vehicle.
+   */
+  public submitOperatorEmergencyRequest(
+    input: OperatorEmergencyRequestInput
+  ): OperatorEmergencyDispatchResult {
+    const ctrl = this.controllers.get(input.intersectionId);
+    if (!ctrl) {
+      return { accepted: false, reason: `Unknown intersection '${input.intersectionId}'.` };
+    }
+
+    const simSec = this.corridorSecond;
+    const rawId = input.vehicleId?.trim();
+    const vehicleId =
+      rawId && rawId.length > 0
+        ? rawId
+        : `op-${input.category}-${input.intersectionId}-${simSec}-${++this.emergencySyncSequence}`;
+
+    const outLink = this.outgoingLinkIndex.get(this.makeRouteKey(input.intersectionId, input.travelDirection));
+    const intendedNextIntersectionId = outLink ? outLink.config.toIntersectionId : null;
+
+    const regResult = this.emergencyTracker.registerObservation(
+      {
+        vehicleId,
+        category: input.category,
+        currentIntersectionId: input.intersectionId,
+        travelDirection: input.travelDirection,
+        intendedNextIntersectionId,
+        timestampSec: simSec,
+        detectionTimestampSec: simSec,
+        estimatedArrivalSecond: null,
+        status: 'detected',
+        sourceType: 'queue',
+        statusReason: `Operator-validated ${input.category.toUpperCase()} dispatch at ${input.intersectionId} (${input.travelDirection.toUpperCase()})`,
+      },
+      simSec
+    );
+
+    if (!regResult.accepted) {
+      return {
+        accepted: false,
+        reason: regResult.rejectionReason ?? 'Operator emergency request failed safety/validation checks.',
+      };
+    }
+
+    ctrl.receiveTransferredVehicles(
+      input.travelDirection,
+      [
+        {
+          id: vehicleId,
+          direction: input.travelDirection,
+          entrySecond: simSec,
+          type: 'emergency',
+          emergencyCategory: input.category,
+          originIntersectionId: input.intersectionId,
+          corridorEntrySecond: simSec,
+        },
+      ],
+      'adaptive'
+    );
+
+    this.synchronizeEmergencyPriorityCorridor(simSec);
+
+    const reqId = `opreq-e${this.corridorEpoch}-t${simSec}-${vehicleId}`;
+    this.logCorridorDiagnostic(
+      'EMERGENCY_OVERRIDE',
+      `Operator Emergency Dispatched (${input.category.toUpperCase()})`,
+      `Validated emergency ${vehicleId} placed on ${input.intersectionId} (${input.travelDirection.toUpperCase()}). Mandatory clearance and safety checks remain enforced.`,
+      'warning',
+      input.intersectionId
+    );
+
+    if (this.useBackendOptimizer) {
+      void backendClient.submitOperatorEmergencyRequest({
+        schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+        simulationEpoch: this.corridorEpoch,
+        simulationSecond: simSec,
+        requestId: reqId,
+        vehicleId,
+        category: input.category,
+        intersectionId: input.intersectionId,
+        travelDirection: input.travelDirection,
+        intendedNextIntersectionId,
+      });
+    }
+
+    return {
+      accepted: true,
+      reason: `Validated operator emergency '${vehicleId}' active at ${input.intersectionId} (${input.travelDirection.toUpperCase()}).`,
+      vehicleId,
+      requestId: reqId,
+    };
   }
 
   /**
@@ -1523,12 +2034,32 @@ export class CorridorCoordinator {
     this.activeCorridorRequestToken = null;
     this.lastCorridorPredictionSimSec = -10;
     this.isCorridorPredictionCallPending = false;
+    this.activeEmergencySyncToken = null;
+    this.activeEmergencySyncRequestId = null;
+    this.lastEmergencySyncDispatchSimSec = -10;
+    this.lastAcceptedEmergencySyncSimSec = -1;
+    this.acceptedEmergencySyncRequestIds.clear();
+    this.backendEmergencyStatus = {
+      syncStatus: 'fallback_local',
+      lastSyncSimSec: null,
+      lastSyncEpoch: null,
+      lastAcceptedRequestId: null,
+      staleRejections: 0,
+      duplicateRejections: 0,
+      acceptedTelemetryCount: 0,
+      rejectedTelemetryCount: 0,
+      advisoriesByIntersection: {},
+      backendActiveRequests: [],
+      backendRecentRequests: [],
+      lastError: null,
+    };
     this.diagnosticSequence = 0;
     this.activeOptimizerSource = 'local';
     this.activeCoordinatedNodes = [];
     this.corridorDiagnostics = [];
 
     backendClient.invalidateCorridorOptimizationRequest();
+    void backendClient.resetEmergencyBackend(this.corridorEpoch);
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -1545,6 +2076,8 @@ export class CorridorCoordinator {
     });
     this.communicationService.reset();
     this.platoonTracker.reset();
+    this.emergencyTracker.reset();
+    this.emergencyPriorityManager.reset();
     this.greenWaveCoordinator.reset();
     this.spillbackMonitor.reset();
     this.platoonVehiclesArrivedTotal = 0;
@@ -1553,6 +2086,31 @@ export class CorridorCoordinator {
 
   public getSpillbackMonitor(): CorridorSpillbackMonitor {
     return this.spillbackMonitor;
+  }
+
+  public getEmergencyTracker(): CorridorEmergencyTracker {
+    return this.emergencyTracker;
+  }
+
+  public getEmergencyTrackingSnapshot(): CorridorEmergencyTrackingSnapshot {
+    return this.emergencyTracker.getSnapshot(this.corridorSecond);
+  }
+
+  public getEmergencyPriorityManager(): CorridorEmergencyPriorityManager {
+    return this.emergencyPriorityManager;
+  }
+
+  public getEmergencyPrioritySnapshot(): CorridorEmergencyPrioritySnapshot {
+    return this.emergencyPriorityManager.getSnapshot(this.corridorSecond);
+  }
+
+  public getBackendEmergencyStatusSnapshot(): BackendEmergencyStatusSnapshot {
+    return {
+      ...this.backendEmergencyStatus,
+      advisoriesByIntersection: { ...this.backendEmergencyStatus.advisoriesByIntersection },
+      backendActiveRequests: [...this.backendEmergencyStatus.backendActiveRequests],
+      backendRecentRequests: [...this.backendEmergencyStatus.backendRecentRequests],
+    };
   }
 
   public getSpillbackSnapshot(): CorridorSpillbackSnapshot {
@@ -1661,6 +2219,7 @@ export class CorridorCoordinator {
       return;
     }
     this.strategy = nextStrategy;
+    this.corridorStrategyVersion += 1;
     this.activeCorridorRequestToken = null;
     this.lastAcceptedCorridorDispatchSimSec = -1;
     this.lastCorridorDispatchSimSec = -10;
@@ -1687,6 +2246,7 @@ export class CorridorCoordinator {
     if (!ctrl) return false;
 
     ctrl.setStrategy(nextStrategy);
+    this.corridorStrategyVersion += 1;
     this.activeCorridorRequestToken = null;
     this.lastAcceptedCorridorDispatchSimSec = -1;
     this.lastCorridorDispatchSimSec = -10;
@@ -1897,6 +2457,9 @@ export class CorridorCoordinator {
       platoonSummary: this.getPlatoonSnapshot(),
       greenWaveSync: this.getGreenWaveSyncSummary(),
       spillbackSummary: this.getSpillbackSnapshot(),
+      emergencyTracking: this.getEmergencyTrackingSnapshot(),
+      emergencyPriority: this.getEmergencyPrioritySnapshot(),
+      backendEmergencySync: this.getBackendEmergencyStatusSnapshot(),
     };
   }
 }

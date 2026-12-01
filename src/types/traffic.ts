@@ -173,6 +173,7 @@ export interface InternalVehicleRecord {
   direction: Direction;
   entrySecond: number;
   type: 'car' | 'bus' | 'truck' | 'emergency';
+  emergencyCategory?: EmergencyVehicleCategory;
   originIntersectionId?: string;
   corridorEntrySecond?: number;
 }
@@ -358,6 +359,9 @@ export interface CorridorState {
   platoonSummary?: CorridorPlatoonSnapshot | null;
   greenWaveSync?: CorridorGreenWaveSyncSummary | null;
   spillbackSummary?: CorridorSpillbackSnapshot | null;
+  emergencyTracking?: CorridorEmergencyTrackingSnapshot | null;
+  emergencyPriority?: CorridorEmergencyPrioritySnapshot | null;
+  backendEmergencySync?: BackendEmergencyStatusSnapshot | null;
 }
 
 export interface CorridorNodeTelemetry {
@@ -492,7 +496,8 @@ export type CorridorMessageType =
   | 'DOWNSTREAM_STATUS'
   | 'HEARTBEAT'
   | 'PLATOON_DETECTED'
-  | 'GREEN_WAVE_RECOMMENDATION';
+  | 'GREEN_WAVE_RECOMMENDATION'
+  | 'EMERGENCY_TELEMETRY';
 
 export type CorridorMessageTarget = typeof CORRIDOR_BROADCAST_TARGET | string;
 
@@ -598,6 +603,7 @@ export interface CorridorMessagePayloadMap {
   HEARTBEAT: HeartbeatMessagePayload;
   PLATOON_DETECTED: PlatoonDetectedMessagePayload;
   GREEN_WAVE_RECOMMENDATION: GreenWaveRecommendationMessagePayload;
+  EMERGENCY_TELEMETRY: EmergencyTelemetryMessagePayload;
 }
 
 export type CorridorMessage<T extends CorridorMessageType = CorridorMessageType> = {
@@ -799,4 +805,228 @@ export interface CorridorSpillbackSnapshot {
   totalSpillbackBlocks: number;
   spillbackIncidentsObserved: number;
   circularWaitPreventionCount: number;
+}
+
+// Stage 6.1: Observational Emergency Vehicle Detection & Tracking Contracts
+
+export type EmergencyVehicleCategory = 'ambulance' | 'fire_truck' | 'police';
+
+export type EmergencyTrackingStatus =
+  | 'detected'
+  | 'approaching'
+  | 'in_transit'
+  | 'arrived'
+  | 'cleared'
+  | 'expired';
+
+export interface EmergencyTelemetryMessagePayload {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  vehicleId: string;
+  category: EmergencyVehicleCategory;
+  currentIntersectionId: string;
+  travelDirection: Direction;
+  intendedNextIntersectionId: string | null;
+  detectionTimestampSec: number;
+  lastUpdateTimestampSec: number;
+  estimatedArrivalSecond: number | null;
+  trackingStatus: EmergencyTrackingStatus;
+  simulationSecond: number;
+}
+
+export interface EmergencyTrackingConfig {
+  maxTrackedVehicles: number;
+  maxHistoryRetained: number;
+  approachingThresholdSec: number;
+  expirationGraceSec: number;
+  staleUpdateAgeSec: number;
+}
+
+export interface TrackedEmergencyVehicle {
+  vehicleId: string;
+  category: EmergencyVehicleCategory;
+  categorySource: 'explicit' | 'inferred';
+  currentIntersectionId: string;
+  travelDirection: Direction;
+  intendedNextIntersectionId: string | null;
+  linkId: string | null;
+  detectedAtSecond: number;
+  lastUpdatedSecond: number;
+  estimatedArrivalSecond: number | null;
+  remainingTravelTimeSec: number | null;
+  status: EmergencyTrackingStatus;
+  sourceType: 'queue' | 'transit' | 'telemetry';
+  sequenceNumber: number;
+  statusReason: string;
+}
+
+export interface CorridorEmergencyTrackingSnapshot {
+  config: EmergencyTrackingConfig;
+  simulationSecond: number;
+  activeVehicles: TrackedEmergencyVehicle[];
+  recentVehicles: TrackedEmergencyVehicle[];
+  totalDetectedCount: number;
+  totalArrivedCount: number;
+  totalClearedCount: number;
+  totalExpiredCount: number;
+  rejectedUpdateCount: number;
+  lastDetectionSecond: number | null;
+}
+
+// Stage 6.2: Controlled Corridor Emergency Preemption & Recovery Contracts
+
+export type EmergencyPriorityLifecycleStatus =
+  | 'active'
+  | 'preparing'
+  | 'serving'
+  | 'passed'
+  | 'completed'
+  | 'released_timeout'
+  | 'rejected';
+
+export interface EmergencyPreemptionConfig {
+  preparationLookaheadSec: number;
+  servingGraceAfterPassSec: number;
+  maxPreemptionHoldSec: number;
+  staleTelemetryAgeSec: number;
+}
+
+export interface EmergencyPriorityRequest {
+  requestId: string;
+  vehicleId: string;
+  category: EmergencyVehicleCategory;
+  categorySource: 'explicit' | 'inferred';
+  originIntersectionId: string;
+  targetIntersectionId: string;
+  travelDirection: Direction;
+  requestedAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+  priorityScore: number;
+  etaSecond: number | null;
+  remainingEtaSec: number | null;
+  status: EmergencyPriorityLifecycleStatus;
+  createdAtSecond: number;
+  updatedAtSecond: number;
+  servingStartedSecond: number | null;
+  passedAtSecond: number | null;
+  reason: string;
+}
+
+export interface CorridorEmergencyPrioritySnapshot {
+  config: EmergencyPreemptionConfig;
+  simulationSecond: number;
+  activeRequests: EmergencyPriorityRequest[];
+  recentRequests: EmergencyPriorityRequest[];
+  activeTargetAxesByIntersection: Record<string, 'NORTH_SOUTH' | 'EAST_WEST' | null>;
+  totalRequestsCreated: number;
+  totalServedCount: number;
+  totalCompletedCount: number;
+  totalTimedOutCount: number;
+  totalRejectedCount: number;
+}
+
+// Stage 6.3: Backend Emergency Priority Synchronization & Operator Controls Contracts
+
+export type BackendEmergencySyncStatus = 'synced' | 'syncing' | 'fallback_local' | 'offline';
+
+export interface BackendEmergencyTelemetryEnvelope {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  requestId?: string | null;
+  vehicleId: string;
+  category: EmergencyVehicleCategory;
+  categorySource: 'explicit' | 'inferred';
+  currentIntersectionId: string;
+  travelDirection: Direction;
+  intendedNextIntersectionId: string | null;
+  detectionTimestampSec: number;
+  lastUpdateTimestampSec: number;
+  estimatedArrivalSecond: number | null;
+  trackingStatus: EmergencyTrackingStatus;
+  sequenceNumber: number;
+}
+
+export interface BackendEmergencyIntersectionSnapshotInput {
+  intersectionId: string;
+  currentPhase: SignalState;
+  phaseTimeElapsed: number;
+  minGreen: number;
+  maxGreen: number;
+  starvationThreshold: number;
+  nsMaxWaitTime: number;
+  ewMaxWaitTime: number;
+  emergencyDirection: Direction | null;
+  strategy: OptimizationStrategy;
+  strategyVersion: number;
+}
+
+export interface BackendEmergencySyncRequest {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  telemetry: BackendEmergencyTelemetryEnvelope[];
+  intersections: BackendEmergencyIntersectionSnapshotInput[];
+}
+
+export interface BackendEmergencyPriorityAdvisory {
+  requestId: string;
+  vehicleId: string;
+  category: EmergencyVehicleCategory;
+  categorySource: 'explicit' | 'inferred';
+  targetIntersectionId: string;
+  requestedAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+  recommendedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  priorityScore: number;
+  etaSecond: number | null;
+  remainingEtaSec: number;
+  status: EmergencyPriorityLifecycleStatus;
+  safetyValidated: boolean;
+  reason: string;
+}
+
+export interface BackendEmergencySyncResponse {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  strategyVersion: number;
+  requestId: string;
+  authoritativeAuthority: string;
+  acceptedTelemetryCount: number;
+  rejectedTelemetryCount: number;
+  activeVehicles: BackendEmergencyTelemetryEnvelope[];
+  recentVehicles: BackendEmergencyTelemetryEnvelope[];
+  advisoriesByIntersection: Record<string, BackendEmergencyPriorityAdvisory>;
+  activeRequests: BackendEmergencyPriorityAdvisory[];
+  recentRequests: BackendEmergencyPriorityAdvisory[];
+  rejectedReasons: string[];
+}
+
+export interface BackendEmergencyStatusSnapshot {
+  syncStatus: BackendEmergencySyncStatus;
+  lastSyncSimSec: number | null;
+  lastSyncEpoch: number | null;
+  lastAcceptedRequestId: string | null;
+  staleRejections: number;
+  duplicateRejections: number;
+  acceptedTelemetryCount: number;
+  rejectedTelemetryCount: number;
+  advisoriesByIntersection: Record<string, BackendEmergencyPriorityAdvisory>;
+  backendActiveRequests: BackendEmergencyPriorityAdvisory[];
+  backendRecentRequests: BackendEmergencyPriorityAdvisory[];
+  lastError: string | null;
+}
+
+export interface OperatorEmergencyRequestInput {
+  vehicleId?: string;
+  category: EmergencyVehicleCategory;
+  intersectionId: string;
+  travelDirection: Direction;
+}
+
+export interface OperatorEmergencyDispatchResult {
+  accepted: boolean;
+  reason: string;
+  vehicleId?: string;
+  requestId?: string;
 }

@@ -24,6 +24,14 @@ try:
         StrategyOptimizationInputPayload,
         evaluate_strategy_optimization,
     )
+    from services.emergency_service import (
+        DEFAULT_EMERGENCY_SERVICE,
+        BackendEmergencyTelemetryResult,
+        EmergencyCorridorStatusResponse,
+        EmergencySyncRequest,
+        EmergencyTelemetryEnvelope,
+        OperatorEmergencyRequestPayload,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -43,6 +51,14 @@ except ImportError:
         PredictiveOptimizationContextModel,
         StrategyOptimizationInputPayload,
         evaluate_strategy_optimization,
+    )
+    from backend.services.emergency_service import (
+        DEFAULT_EMERGENCY_SERVICE,
+        BackendEmergencyTelemetryResult,
+        EmergencyCorridorStatusResponse,
+        EmergencySyncRequest,
+        EmergencyTelemetryEnvelope,
+        OperatorEmergencyRequestPayload,
     )
 
 app = FastAPI(
@@ -723,6 +739,55 @@ def predict_corridor_congestion(req: CorridorPredictionRequestPayload):
     Batched multi-intersection predictive congestion forecast endpoint.
     """
     return compute_corridor_forecasts(req)
+
+
+# Stage 6.3: Versioned Backend Emergency Telemetry, Priority Sync & Operator Validation Endpoints
+
+@app.post("/api/emergency/telemetry", response_model=BackendEmergencyTelemetryResult)
+def receive_emergency_telemetry(payload: EmergencyTelemetryEnvelope):
+    """
+    Receives and validates versioned Stage 6.1/6.3 emergency vehicle telemetry,
+    rejecting duplicate, stale, malformed, or out-of-order updates cleanly.
+    """
+    return DEFAULT_EMERGENCY_SERVICE.ingest_telemetry(payload)
+
+
+@app.post("/api/emergency/sync", response_model=EmergencyCorridorStatusResponse)
+def synchronize_emergency_corridor(req: EmergencySyncRequest):
+    """
+    Synchronizes emergency tracking & safety-validated priority advisories for the
+    3-intersection corridor. Frontend coordinator retains final signal authority.
+    """
+    try:
+        return DEFAULT_EMERGENCY_SERVICE.evaluate_corridor_sync(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/emergency/operator", response_model=BackendEmergencyTelemetryResult)
+def submit_operator_emergency_request(req: OperatorEmergencyRequestPayload):
+    """
+    Validates a manual operator emergency dispatch request under identical route,
+    duplicate, stale, and epoch checks as automated detections.
+    """
+    return DEFAULT_EMERGENCY_SERVICE.handle_operator_request(req)
+
+
+@app.get("/api/emergency/status", response_model=EmergencyCorridorStatusResponse)
+def get_emergency_corridor_status():
+    """
+    Returns current backend emergency corridor coordination status plus active and completed requests.
+    """
+    return DEFAULT_EMERGENCY_SERVICE.get_status_snapshot()
+
+
+@app.post("/api/emergency/reset", response_model=EmergencyCorridorStatusResponse)
+def reset_emergency_corridor_state(simulationEpoch: int = 0):
+    """
+    Resets backend emergency tracking state cleanly across simulation epoch resets.
+    """
+    DEFAULT_EMERGENCY_SERVICE.reset(epoch=simulationEpoch)
+    return DEFAULT_EMERGENCY_SERVICE.get_status_snapshot()
 
 
 if __name__ == "__main__":

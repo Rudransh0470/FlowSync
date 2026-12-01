@@ -10,6 +10,7 @@ import {
   CorridorMessageType,
   CorridorNodeCommHealth,
   DownstreamStatusMessagePayload,
+  EmergencyTelemetryMessagePayload,
   GreenWaveRecommendationMessagePayload,
   HeartbeatMessagePayload,
   NodeConnectivityStatus,
@@ -27,10 +28,20 @@ const VALID_MESSAGE_TYPES: ReadonlySet<CorridorMessageType> = new Set([
   'HEARTBEAT',
   'PLATOON_DETECTED',
   'GREEN_WAVE_RECOMMENDATION',
+  'EMERGENCY_TELEMETRY',
 ]);
 
 const VALID_DIRECTIONS = new Set(['north', 'south', 'east', 'west']);
 const VALID_PLATOON_CONFIDENCE = new Set(['low', 'medium', 'high', 'unavailable']);
+const VALID_EMERGENCY_CATEGORIES = new Set(['ambulance', 'fire_truck', 'police']);
+const VALID_EMERGENCY_STATUSES = new Set([
+  'detected',
+  'approaching',
+  'in_transit',
+  'arrived',
+  'cleared',
+  'expired',
+]);
 
 const VALID_SIGNAL_PHASES = new Set([
   'NORTH_SOUTH_GREEN',
@@ -252,6 +263,30 @@ function isValidPayload(messageType: CorridorMessageType, payload: unknown, simS
         gw.confidenceLevel !== 'unavailable' &&
         typeof gw.explanation === 'string' &&
         gw.explanation.length > 0
+      );
+    }
+    case 'EMERGENCY_TELEMETRY': {
+      const em = p as unknown as EmergencyTelemetryMessagePayload;
+      return (
+        em.schemaVersion === CORRIDOR_MESSAGE_SCHEMA_VERSION &&
+        typeof em.vehicleId === 'string' &&
+        em.vehicleId.trim().length > 0 &&
+        VALID_EMERGENCY_CATEGORIES.has(em.category) &&
+        typeof em.currentIntersectionId === 'string' &&
+        em.currentIntersectionId.trim().length > 0 &&
+        VALID_DIRECTIONS.has(em.travelDirection) &&
+        (em.intendedNextIntersectionId === null ||
+          (typeof em.intendedNextIntersectionId === 'string' &&
+            em.intendedNextIntersectionId.trim().length > 0 &&
+            em.intendedNextIntersectionId !== em.currentIntersectionId)) &&
+        isFiniteNonNeg(em.detectionTimestampSec) &&
+        isFiniteNonNeg(em.lastUpdateTimestampSec) &&
+        em.lastUpdateTimestampSec >= em.detectionTimestampSec &&
+        em.lastUpdateTimestampSec <= simSec &&
+        (em.estimatedArrivalSecond === null ||
+          (isFiniteNonNeg(em.estimatedArrivalSecond) &&
+            em.estimatedArrivalSecond >= em.detectionTimestampSec)) &&
+        VALID_EMERGENCY_STATUSES.has(em.trackingStatus)
       );
     }
     default:

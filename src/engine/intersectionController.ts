@@ -110,6 +110,16 @@ export class IntersectionController {
     epoch: number;
     strategyVersion: number;
   } | null = null;
+  private activeCorridorEmergencyPriority: {
+    requestId: string;
+    vehicleId: string;
+    category: string;
+    targetAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+    etaSecond: number | null;
+    expiresAtSimSec: number;
+    reason: string;
+    epoch: number;
+  } | null = null;
 
   // Separate traffic flow accounting per benchmark mode
   private trafficBreakdown: TrafficFlowBreakdown = {
@@ -341,6 +351,7 @@ export class IntersectionController {
     this.activeOptimizerSource = 'local';
     this.activeGreenWaveAdvisory = null;
     this.activeUpstreamSpillbackHold = null;
+    this.activeCorridorEmergencyPriority = null;
 
     if (!this.externalBackendControl) {
       backendClient.invalidateOptimizationRequest();
@@ -722,6 +733,77 @@ export class IntersectionController {
   }
 
   /**
+   * Stage 6.2 Controlled Corridor Emergency Preemption.
+   * Overrides ordinary green-wave and spillback holds while remaining strictly subject
+   * to safetyStateMachine clearances (yellow/all-red), min/max green, and anti-starvation bounds.
+   */
+  public applyCorridorEmergencyPriority(
+    grant: {
+      requestId: string;
+      vehicleId: string;
+      category: string;
+      targetAxis: 'NORTH_SOUTH' | 'EAST_WEST';
+      etaSecond: number | null;
+      expiresAtSimSec: number;
+      reason: string;
+    },
+    expectedEpoch: number
+  ): { applied: boolean; reason: string } {
+    if (this.simulationEpoch !== expectedEpoch) {
+      return { applied: false, reason: 'Stale simulation epoch' };
+    }
+    if (this.intersection.emergencyActive) {
+      this.activeCorridorEmergencyPriority = null;
+      return { applied: false, reason: 'Manual local emergency preemption holds priority' };
+    }
+    if (
+      (grant.targetAxis !== 'NORTH_SOUTH' && grant.targetAxis !== 'EAST_WEST') ||
+      !Number.isFinite(grant.expiresAtSimSec) ||
+      this.simulationSecond > grant.expiresAtSimSec
+    ) {
+      this.activeCorridorEmergencyPriority = null;
+      return { applied: false, reason: 'Invalid or expired corridor emergency priority grant' };
+    }
+
+    const a = this.intersection.approaches;
+    const opposingWait =
+      grant.targetAxis === 'NORTH_SOUTH'
+        ? Math.max(a.east.currentWaitTime, a.west.currentWaitTime)
+        : Math.max(a.north.currentWaitTime, a.south.currentWaitTime);
+    const guardWait = Math.max(12, this.config.starvationThreshold - 4);
+    if (opposingWait >= guardWait) {
+      this.activeCorridorEmergencyPriority = null;
+      return {
+        applied: false,
+        reason: `Anti-starvation fairness released emergency hold (${opposingWait}s >= ${guardWait}s)`,
+      };
+    }
+
+    // Stage 6.2 overrides ordinary green-wave and upstream spillback holds cleanly
+    this.activeGreenWaveAdvisory = null;
+    this.activeUpstreamSpillbackHold = null;
+    this.activeCorridorEmergencyPriority = {
+      requestId: grant.requestId,
+      vehicleId: grant.vehicleId,
+      category: grant.category,
+      targetAxis: grant.targetAxis,
+      etaSecond: grant.etaSecond,
+      expiresAtSimSec: grant.expiresAtSimSec,
+      reason: grant.reason,
+      epoch: this.simulationEpoch,
+    };
+
+    return { applied: true, reason: `Stage 6.2 emergency priority armed for ${grant.vehicleId} (${grant.targetAxis})` };
+  }
+
+  public clearCorridorEmergencyPriority(expectedEpoch?: number): void {
+    if (expectedEpoch !== undefined && this.simulationEpoch !== expectedEpoch) {
+      return;
+    }
+    this.activeCorridorEmergencyPriority = null;
+  }
+
+  /**
    * Advances this intersection by 1 simulation second.
    * Optionally coordinates departure acceptance before popping vehicles from queues.
    */
@@ -1092,6 +1174,66 @@ export class IntersectionController {
       }
     }
 
+    // Stage 6.2 Controlled Corridor Emergency Priority (overrides green-wave & spillback; strictly safety-validated)
+    if (this.activeCorridorEmergencyPriority) {
+      const ep = this.activeCorridorEmergencyPriority;
+      const a = this.intersection.approaches;
+      const opposingWait =
+        ep.targetAxis === 'NORTH_SOUTH'
+          ? Math.max(a.east.currentWaitTime, a.west.currentWaitTime)
+          : Math.max(a.north.currentWaitTime, a.south.currentWaitTime);
+      const starvationLimit = Math.max(12, this.config.starvationThreshold - 4);
+      const epValid =
+        ep.epoch === this.simulationEpoch &&
+        !this.intersection.emergencyActive &&
+        this.simulationSecond <= ep.expiresAtSimSec &&
+        !optimization.metrics.starvationDetected &&
+        opposingWait < starvationLimit;
+
+      if (!epValid) {
+        this.activeCorridorEmergencyPriority = null;
+      } else {
+        const epTargetState: SignalState =
+          ep.targetAxis === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN';
+        const minGreen = Math.max(1, this.config.minGreenTime);
+        const maxGreen = Math.max(minGreen, this.config.maxGreenTime);
+        const epDuration = Math.max(minGreen, Math.min(maxGreen, Math.max(optimization.recommendedGreenDuration, 26)));
+
+        const epCandidate: OptimizationDecision = {
+          ...optimization,
+          selectedPhase: ep.targetAxis,
+          targetState: epTargetState,
+          recommendedGreenDuration: epDuration,
+          reason: `${optimization.reason} [Stage 6.2 Corridor Emergency: ${ep.vehicleId} (${ep.category})]`,
+        };
+
+        const epValidation = validateOptimizationDecision({
+          decision: epCandidate,
+          source: 'corridor',
+          intersectionId: this.id,
+          currentPhase: current,
+          phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          approaches: this.intersection.approaches,
+          emergencyActive: this.intersection.emergencyActive,
+          emergencyDirection: this.intersection.emergencyDirection,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        this.lastSafetyValidation = epValidation;
+
+        if (epValidation.valid) {
+          optimization = epCandidate;
+        } else {
+          this.activeCorridorEmergencyPriority = null;
+          this.recordSafetyRejection(
+            epCandidate,
+            epValidation,
+            'Stage 6.2 emergency priority failed safety validation; reverted cleanly to safe local optimization.'
+          );
+        }
+      }
+    }
+
     this.intersection.overallCongestion = optimization.congestionStatus;
 
     // Mandatory state machine progression with Yellow and All-Red clearance
@@ -1457,12 +1599,33 @@ export class IntersectionController {
       const queue = queues[dir];
       if (queue.length === 0) return;
 
-      const chance = light === 'GREEN' ? 0.65 : light === 'YELLOW' ? 0.25 : 0;
+      // Physically realistic pull-over yielding in adaptive mode ONLY while signal light is GREEN:
+      // an emergency vehicle may advance at most 1 queue position per green tick ahead of yielding ordinary traffic,
+      // never advancing during RED/YELLOW/ALL_RED and never jumping multiple slots or bypassing clearances.
+      if (mode === 'adaptive' && light === 'GREEN' && queue.length > 1) {
+        for (let idx = 1; idx < queue.length; idx++) {
+          if (queue[idx].type === 'emergency' && queue[idx - 1].type !== 'emergency') {
+            const yieldingCar = queue[idx - 1];
+            queue[idx - 1] = queue[idx];
+            queue[idx] = yieldingCar;
+            break;
+          }
+        }
+      }
+
+      const candidate = queue[0];
+      if (!candidate) return;
+
+      const chance =
+        light === 'GREEN'
+          ? mode === 'adaptive' && candidate.type === 'emergency'
+            ? 1.0
+            : 0.65
+          : light === 'YELLOW'
+          ? 0.25
+          : 0;
       const roll = hashSeededUnit(this.arrivalSeed, this.simulationSecond, dir, 'lane-depart');
       if (chance > 0 && roll < chance) {
-        const candidate = queue[0];
-        if (!candidate) return;
-
         // Only remove vehicle from source queue if transfer/exit recording succeeds
         let outcome: DepartureOutcome = 'exit';
         if (onDepartureCandidate) {
@@ -1863,6 +2026,7 @@ export class IntersectionController {
     this.activeOptimizerSource = 'local';
     this.activeGreenWaveAdvisory = null;
     this.activeUpstreamSpillbackHold = null;
+    this.activeCorridorEmergencyPriority = null;
 
     if (!this.externalBackendControl) {
       backendClient.invalidateOptimizationRequest();
@@ -1891,6 +2055,7 @@ export class IntersectionController {
     this.intersection.emergencyDirection = direction;
     this.activeGreenWaveAdvisory = null;
     this.activeUpstreamSpillbackHold = null;
+    this.activeCorridorEmergencyPriority = null;
 
     this.logActivity(
       'EMERGENCY_OVERRIDE',
