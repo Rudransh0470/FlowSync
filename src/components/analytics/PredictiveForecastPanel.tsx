@@ -5,11 +5,22 @@ import {
   ArrowDownRight,
   ArrowRight,
   ArrowUpRight,
+  CheckCircle2,
   Gauge,
+  Info,
   TrendingUp,
 } from 'lucide-react';
 import { useTraffic } from '../../context/TrafficContext';
-import { CongestionForecast, ForecastRiskLevel } from '../../types/traffic';
+import {
+  CongestionForecast,
+  CorridorState,
+  ForecastRiskLevel,
+  OptimizationStrategy,
+} from '../../types/traffic';
+import {
+  deriveIntersectionStrategyStatus,
+  STRATEGY_METADATA_BY_ID,
+} from '../corridor/StrategyStatusBadge';
 
 const RISK_BADGE_CLASSES: Record<ForecastRiskLevel, string> = {
   LOW: 'bg-[#EAF3EB] text-[#527C65] border-[#CDE3D2]',
@@ -24,25 +35,49 @@ const IMPACT_DOT_CLASSES: Record<'increasing' | 'decreasing' | 'neutral', string
   neutral: 'bg-[#858D84]',
 };
 
-export const PredictiveForecastPanel: React.FC = () => {
-  const {
-    corridorState,
-    selectedCorridorNodeId,
-    setSelectedCorridorNodeId,
-    primaryForecast,
-  } = useTraffic();
+export interface PredictiveForecastPanelViewProps {
+  corridorState: CorridorState;
+  selectedCorridorNodeId: string;
+  onSelectNode: (id: string) => void;
+  globalStrategy: OptimizationStrategy;
+  nodeStrategies: Record<string, OptimizationStrategy>;
+  primaryForecast: CongestionForecast | null;
+}
 
+export const PredictiveForecastPanelView: React.FC<PredictiveForecastPanelViewProps> = ({
+  corridorState,
+  selectedCorridorNodeId,
+  onSelectNode,
+  globalStrategy,
+  nodeStrategies,
+  primaryForecast,
+}) => {
   const selectedNode =
     corridorState.intersections.find((node) => node.id === selectedCorridorNodeId) ??
     corridorState.intersections[0];
 
+  const selectedNodeId = selectedNode?.id ?? '';
   const forecast: CongestionForecast | null =
-    corridorState.forecastSummary?.nodeForecasts?.[selectedNode?.id ?? ''] ??
+    corridorState.forecastSummary?.nodeForecasts?.[selectedNodeId] ??
     selectedNode?.forecast ??
     primaryForecast;
 
+  const configuredStrategy =
+    nodeStrategies[selectedNodeId] ?? selectedNode?.optimizationStrategy ?? globalStrategy;
+  const latestDecision = selectedNode?.optimizationHistory?.[0];
+  const nodeStrategyStatus = deriveIntersectionStrategyStatus({
+    globalStrategy,
+    configuredStrategy,
+    simulationSecond: corridorState.simulationSecond,
+    emergencyActive: Boolean(selectedNode?.intersection.emergencyActive),
+    emergencyDirection: selectedNode?.intersection.emergencyDirection,
+    latestDecision,
+    forecast,
+  });
+
   const summary = corridorState.forecastSummary;
   const currentQueue = selectedNode?.intersection.totalVehiclesQueued ?? forecast?.currentQueue ?? 0;
+  const predictiveCtx = latestDecision?.strategy === 'predictive' ? latestDecision.predictiveContext : undefined;
 
   const renderTrendIcon = (trend?: CongestionForecast['trend']) => {
     if (trend === 'GROWING') return <ArrowUpRight className="w-3.5 h-3.5 text-[#D96A60]" />;
@@ -55,12 +90,23 @@ export const PredictiveForecastPanel: React.FC = () => {
       {/* Header & Intersection Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="text-sm font-bold text-[#292E2A] uppercase tracking-wider flex items-center gap-2">
-            <TrendingUp className="w-4 h-4 text-[#527C65]" />
-            <span>Predictive Congestion Forecast</span>
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold text-[#292E2A] uppercase tracking-wider flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#527C65]" />
+              <span>Predictive Congestion Forecast</span>
+            </h3>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                nodeStrategyStatus.forecastValidNow
+                  ? 'bg-[#EAF3EB] text-[#527C65] border-[#CDE3D2]'
+                  : 'bg-[#FAF3E8] text-[#B88322] border-[#F2DFBE]'
+              }`}
+            >
+              Telemetry: {nodeStrategyStatus.forecastStatusLabel}
+            </span>
+          </div>
           <p className="text-xs text-[#858D84] mt-0.5">
-            Deterministic 30s / 60s / 120s queue horizon model from rolling arrival and departure rates (telemetry only)
+            30s / 60s / 120s queue forecast telemetry — actual signal switching remains governed by optimizer strategy and safety interlocks
           </p>
         </div>
 
@@ -68,10 +114,12 @@ export const PredictiveForecastPanel: React.FC = () => {
           {corridorState.intersections.map((node) => {
             const isSelected = node.id === selectedNode?.id;
             const nodeRisk = node.forecast?.riskLevel ?? 'LOW';
+            const nodeStrat = nodeStrategies[node.id] ?? node.optimizationStrategy ?? globalStrategy;
             return (
               <button
                 key={node.id}
-                onClick={() => setSelectedCorridorNodeId(node.id)}
+                type="button"
+                onClick={() => onSelectNode(node.id)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
                   isSelected
                     ? 'bg-[#527C65] text-white border-[#527C65]'
@@ -79,8 +127,11 @@ export const PredictiveForecastPanel: React.FC = () => {
                 }`}
               >
                 <span>{node.id}</span>
+                <span className={`ml-1 text-[10px] ${isSelected ? 'text-white/90' : 'text-[#858D84]'}`}>
+                  [{STRATEGY_METADATA_BY_ID[nodeStrat].label}]
+                </span>
                 {node.forecast && (
-                  <span className={`ml-1.5 text-[10px] ${isSelected ? 'text-white/90' : 'text-[#858D84]'}`}>
+                  <span className={`ml-1 text-[10px] ${isSelected ? 'text-white/90' : 'text-[#858D84]'}`}>
                     ({nodeRisk})
                   </span>
                 )}
@@ -90,14 +141,77 @@ export const PredictiveForecastPanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Honest Distinction: Forecast Telemetry vs Signal Decision Control */}
+      {configuredStrategy === 'predictive' ? (
+        nodeStrategyStatus.sourceMode === 'predictive_forecast' && predictiveCtx ? (
+          <div className="p-3.5 rounded-xl bg-[#EAF3EB]/60 border border-[#CDE3D2] flex flex-wrap items-center justify-between gap-3 text-xs text-[#292E2A]">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#527C65] shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-[#292E2A]">
+                  Signal Decision Status: Predictive Optimization Active on {selectedNodeId}
+                </div>
+                <p className="text-[11px] text-[#527C65]">
+                  Latest signal decision applied forecast adjustments (age {predictiveCtx.forecastAgeSec ?? 0}s, weight{' '}
+                  {Math.round(predictiveCtx.confidenceWeight * 100)}%).
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+              <span className="px-2 py-0.5 rounded bg-white border border-[#CDE3D2]">
+                NS Bonus: +{predictiveCtx.nsPredictiveBonus}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-white border border-[#CDE3D2]">
+                EW Bonus: +{predictiveCtx.ewPredictiveBonus}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-white border border-[#CDE3D2]">
+                Green Adj: {predictiveCtx.greenAdjustmentSec >= 0 ? '+' : ''}
+                {predictiveCtx.greenAdjustmentSec}s
+              </span>
+            </div>
+          </div>
+        ) : nodeStrategyStatus.sourceMode === 'emergency' ? (
+          <div className="p-3.5 rounded-xl bg-[#FCEEED] border border-[#F4C7C3] flex items-start gap-2.5 text-xs text-[#D96A60]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Signal Decision Status: Emergency Preemption Active.</span>{' '}
+              Predictive forecast adjustments are suppressed while emergency clearance runs on {selectedNodeId}.
+            </div>
+          </div>
+        ) : (
+          <div className="p-3.5 rounded-xl bg-[#FAF3E8] border border-[#F2DFBE] flex items-start gap-2.5 text-xs text-[#8A5F14]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#DDA65A]" />
+            <div>
+              <div className="font-bold">
+                Signal Decision Status: {nodeStrategyStatus.activeControlLabel} (Predictive Not Active)
+              </div>
+              <p className="text-[11px] mt-0.5">
+                {nodeStrategyStatus.fallbackReason ??
+                  'Forecast is unavailable, stale, under-warmed (<4 samples), or below 40% confidence. Controller is executing exact deterministic Webster fallback.'}
+              </p>
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="p-3 rounded-xl bg-[#F7F7F2] border border-[#EAECE6] flex items-start gap-2 text-xs text-[#697268]">
+          <Info className="w-4 h-4 shrink-0 mt-0.5 text-[#527C65]" />
+          <div>
+            <span className="font-bold text-[#292E2A]">
+              Advisory Forecast Telemetry Only ({selectedNodeId} is set to {STRATEGY_METADATA_BY_ID[configuredStrategy].label}):
+            </span>{' '}
+            Signals on this intersection are controlled by {STRATEGY_METADATA_BY_ID[configuredStrategy].shortLabel}, not congestion forecasts.
+          </div>
+        </div>
+      )}
+
       {/* Main Forecast Cards */}
       {!forecast ? (
         <div className="p-4 rounded-xl bg-[#F7F7F2] border border-[#EAECE6] flex items-center justify-between text-xs text-[#858D84]">
           <span>
-            Current queue on <strong className="text-[#292E2A]">{selectedNode?.id ?? 'int-02'}</strong>: {currentQueue}{' '}
-            vehicles. Start or step the simulation to populate rolling forecast horizons.
+            Forecast unavailable for <strong className="text-[#292E2A]">{selectedNode?.id ?? 'int-02'}</strong> (current queue:{' '}
+            {currentQueue} vehicles). Start or step the simulation to accumulate telemetry samples (minimum 4s warm-up required).
           </span>
-          <span className="font-mono font-semibold text-[#527C65]">0/30s window</span>
+          <span className="font-mono font-semibold text-[#B88322] shrink-0 ml-2">0/4 min samples</span>
         </div>
       ) : (
         <>
@@ -264,5 +378,27 @@ export const PredictiveForecastPanel: React.FC = () => {
         </>
       )}
     </div>
+  );
+};
+
+export const PredictiveForecastPanel: React.FC = () => {
+  const {
+    corridorState,
+    selectedCorridorNodeId,
+    setSelectedCorridorNodeId,
+    globalStrategy,
+    nodeStrategies,
+    primaryForecast,
+  } = useTraffic();
+
+  return (
+    <PredictiveForecastPanelView
+      corridorState={corridorState}
+      selectedCorridorNodeId={selectedCorridorNodeId}
+      onSelectNode={setSelectedCorridorNodeId}
+      globalStrategy={globalStrategy}
+      nodeStrategies={nodeStrategies}
+      primaryForecast={primaryForecast}
+    />
   );
 };

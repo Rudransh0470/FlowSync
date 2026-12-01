@@ -4,8 +4,14 @@ import {
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
   IntersectionOptimizationDecision,
+  OptimizationStrategy,
+  PredictiveOptimizationContext,
   TrafficTelemetrySample,
 } from '../types/traffic';
+
+function isValidOptimizationStrategy(strategy: unknown): strategy is OptimizationStrategy {
+  return strategy === 'fixed' || strategy === 'webster' || strategy === 'predictive';
+}
 
 export interface BackendPredictionRequest {
   intersectionId: string;
@@ -41,9 +47,17 @@ export interface BackendOptimizationRequest {
   minGreen?: number;
   maxGreen?: number;
   starvationThreshold?: number;
+  strategy?: OptimizationStrategy;
+  phaseElapsed?: number;
+  targetPhase?: string;
+  simulationSecond?: number;
+  forecast?: CongestionForecast | null;
+  nsAxisSlopePerSec?: number;
+  ewAxisSlopePerSec?: number;
 }
 
 export interface BackendOptimizationResponse {
+  strategy?: OptimizationStrategy;
   selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
   recommendedGreenDuration: number;
   congestionStatus: 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL';
@@ -54,6 +68,7 @@ export interface BackendOptimizationResponse {
     ewScore: number;
     starvationThreshold: number;
   };
+  predictiveContext?: PredictiveOptimizationContext;
 }
 
 class BackendClient {
@@ -61,11 +76,85 @@ class BackendClient {
   private isAvailable: boolean = false;
   private lastChecked: number = 0;
 
-  // Separate in-flight locks prevent single-intersection and batched corridor dispatches from blocking one another
-  private isRequestInFlight: boolean = false;
-  private isCorridorRequestInFlight: boolean = false;
+  // Token-protected in-flight locks prevent an old timed-out/aborted request's finally block
+  // from clearing a newer request's lock, while isolating single/corridor/prediction pipelines.
+  private requestTokenCounter: number = 0;
+  private activeOptToken: number | null = null;
+  private activeOptAbort: AbortController | null = null;
+  private activeCorridorOptToken: number | null = null;
+  private activeCorridorOptAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
+
+  private fetchWithTimeoutOrAbort(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    controller: AbortController
+  ): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          controller.abort();
+          reject(new Error('Request timed out'));
+        }
+      }, timeoutMs);
+
+      const onAbort = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('Request aborted'));
+        }
+      };
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+
+      fetch(url, { ...init, signal: controller.signal })
+        .then((res) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(res);
+          }
+        })
+        .catch((err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        });
+    });
+  }
+
+  /**
+   * Cancels/invalidates any currently in-flight single-intersection optimization request
+   * (e.g., on reset or strategy switch) so a stale response cannot occupy or clear the lock.
+   */
+  invalidateOptimizationRequest(): void {
+    const prev = this.activeOptAbort;
+    this.activeOptToken = null;
+    this.activeOptAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  /**
+   * Cancels/invalidates any currently in-flight batched corridor optimization request.
+   */
+  invalidateCorridorOptimizationRequest(): void {
+    const prev = this.activeCorridorOptAbort;
+    this.activeCorridorOptToken = null;
+    this.activeCorridorOptAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
 
   /**
    * Probes FastAPI health endpoint with a short timeout.
@@ -97,16 +186,16 @@ class BackendClient {
   }
 
   hasRequestInFlight(): boolean {
-    return this.isRequestInFlight;
+    return this.activeOptToken !== null;
   }
 
   hasCorridorRequestInFlight(): boolean {
-    return this.isCorridorRequestInFlight;
+    return this.activeCorridorOptToken !== null;
   }
 
   /**
    * Asynchronously requests a single-intersection optimization decision from the FastAPI backend.
-   * Employs timeout aborts and strict payload validation.
+   * Employs timeout aborts, token-guarded locks, and strict payload validation.
    * Returns null if backend is offline or response is invalid, allowing seamless local fallback.
    */
   async requestOptimization(req: BackendOptimizationRequest): Promise<BackendOptimizationResponse | null> {
@@ -114,37 +203,53 @@ class BackendClient {
       return null;
     }
 
-    if (this.isRequestInFlight) {
+    if (this.activeOptToken !== null) {
       return null;
     }
 
-    this.isRequestInFlight = true;
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeOptToken = token;
+    this.activeOptAbort = controller;
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      const payload: Record<string, unknown> = {
+        nsVehicles: Math.max(0, req.nsVehicles),
+        ewVehicles: Math.max(0, req.ewVehicles),
+        nsDensity: Math.max(0, Math.min(100, req.nsDensity)),
+        ewDensity: Math.max(0, Math.min(100, req.ewDensity)),
+        nsMaxWaitTime: Math.max(0, req.nsMaxWaitTime),
+        ewMaxWaitTime: Math.max(0, req.ewMaxWaitTime),
+        currentPhase: req.currentPhase,
+        minGreen: req.minGreen ?? 10,
+        maxGreen: req.maxGreen ?? 60,
+        starvationThreshold: req.starvationThreshold ?? 50,
+      };
+      if (req.strategy !== undefined) payload.strategy = req.strategy;
+      if (req.phaseElapsed !== undefined) payload.phaseElapsed = Math.max(0, req.phaseElapsed);
+      if (req.targetPhase !== undefined) payload.targetPhase = req.targetPhase;
+      if (req.simulationSecond !== undefined) payload.simulationSecond = Math.max(0, req.simulationSecond);
+      if (req.forecast !== undefined) payload.forecast = req.forecast;
+      if (req.nsAxisSlopePerSec !== undefined) payload.nsAxisSlopePerSec = req.nsAxisSlopePerSec;
+      if (req.ewAxisSlopePerSec !== undefined) payload.ewAxisSlopePerSec = req.ewAxisSlopePerSec;
 
-      const res = await fetch(`${this.baseUrl}/api/optimize`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/optimize`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify({
-          nsVehicles: Math.max(0, req.nsVehicles),
-          ewVehicles: Math.max(0, req.ewVehicles),
-          nsDensity: Math.max(0, Math.min(100, req.nsDensity)),
-          ewDensity: Math.max(0, Math.min(100, req.ewDensity)),
-          nsMaxWaitTime: Math.max(0, req.nsMaxWaitTime),
-          ewMaxWaitTime: Math.max(0, req.ewMaxWaitTime),
-          currentPhase: req.currentPhase,
-          minGreen: req.minGreen ?? 10,
-          maxGreen: req.maxGreen ?? 60,
-          starvationThreshold: req.starvationThreshold ?? 50,
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+        1500,
+        controller
+      );
+
+      if (this.activeOptToken !== token) {
+        return null;
+      }
 
       if (!res.ok) {
         this.isAvailable = false;
@@ -153,12 +258,20 @@ class BackendClient {
       }
 
       const data = await res.json();
+      if (this.activeOptToken !== token) {
+        return null;
+      }
 
-      // Validate response structure
       if (
+        data &&
+        typeof data === 'object' &&
+        isValidOptimizationStrategy(data.strategy) &&
+        (!req.strategy || data.strategy === req.strategy) &&
         (data.selectedPhase === 'NORTH_SOUTH' || data.selectedPhase === 'EAST_WEST') &&
         typeof data.recommendedGreenDuration === 'number' &&
-        data.recommendedGreenDuration > 0
+        data.recommendedGreenDuration > 0 &&
+        typeof data.metrics?.nsScore === 'number' &&
+        typeof data.metrics?.ewScore === 'number'
       ) {
         this.isAvailable = true;
         this.lastChecked = Date.now();
@@ -167,11 +280,16 @@ class BackendClient {
 
       return null;
     } catch {
-      this.isAvailable = false;
-      this.lastChecked = Date.now();
+      if (this.activeOptToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
       return null;
     } finally {
-      this.isRequestInFlight = false;
+      if (this.activeOptToken === token) {
+        this.activeOptToken = null;
+        this.activeOptAbort = null;
+      }
     }
   }
 
@@ -181,6 +299,7 @@ class BackendClient {
     return (
       typeof d.intersectionId === 'string' &&
       d.intersectionId.length > 0 &&
+      isValidOptimizationStrategy(d.strategy) &&
       (d.selectedPhase === 'NORTH_SOUTH' || d.selectedPhase === 'EAST_WEST') &&
       typeof d.recommendedGreenDuration === 'number' &&
       d.recommendedGreenDuration > 0 &&
@@ -200,16 +319,16 @@ class BackendClient {
       return null;
     }
 
-    if (this.isCorridorRequestInFlight) {
+    if (this.activeCorridorOptToken !== null) {
       return null;
     }
 
-    this.isCorridorRequestInFlight = true;
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeCorridorOptToken = token;
+    this.activeCorridorOptAbort = controller;
 
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1500);
-
       const sanitizedPayload: CorridorOptimizationRequest = {
         simulationSecond: Math.max(0, Math.round(req.simulationSecond)),
         greenWaveEnabled: Boolean(req.greenWaveEnabled),
@@ -248,19 +367,30 @@ class BackendClient {
           minGreen: Math.max(1, node.minGreen),
           maxGreen: Math.max(1, node.maxGreen),
           starvationThreshold: Math.max(1, node.starvationThreshold),
+          ...(node.strategy !== undefined ? { strategy: node.strategy } : {}),
+          ...(node.forecast !== undefined ? { forecast: node.forecast } : {}),
+          ...(node.nsAxisSlopePerSec !== undefined ? { nsAxisSlopePerSec: node.nsAxisSlopePerSec } : {}),
+          ...(node.ewAxisSlopePerSec !== undefined ? { ewAxisSlopePerSec: node.ewAxisSlopePerSec } : {}),
         })),
       };
 
-      const res = await fetch(`${this.baseUrl}/api/corridor/optimize`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/corridor/optimize`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(sanitizedPayload),
         },
-        body: JSON.stringify(sanitizedPayload),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+        1500,
+        controller
+      );
+
+      if (this.activeCorridorOptToken !== token) {
+        return null;
+      }
 
       if (!res.ok) {
         this.isAvailable = false;
@@ -269,11 +399,13 @@ class BackendClient {
       }
 
       const data = await res.json();
+      if (this.activeCorridorOptToken !== token) {
+        return null;
+      }
       if (!data || typeof data !== 'object' || typeof data.simulationSecond !== 'number' || !data.decisions || typeof data.decisions !== 'object') {
         return null;
       }
 
-      // Filter and validate individual node decisions; missing nodes will fall back locally in CorridorCoordinator
       const validatedDecisions: Record<string, IntersectionOptimizationDecision> = {};
       for (const [nodeId, rawDecision] of Object.entries(data.decisions)) {
         if (this.isValidIntersectionDecision(rawDecision) && rawDecision.intersectionId === nodeId) {
@@ -302,11 +434,16 @@ class BackendClient {
         decisions: validatedDecisions,
       };
     } catch {
-      this.isAvailable = false;
-      this.lastChecked = Date.now();
+      if (this.activeCorridorOptToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
       return null;
     } finally {
-      this.isCorridorRequestInFlight = false;
+      if (this.activeCorridorOptToken === token) {
+        this.activeCorridorOptToken = null;
+        this.activeCorridorOptAbort = null;
+      }
     }
   }
 

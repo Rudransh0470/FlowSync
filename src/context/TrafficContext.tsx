@@ -13,6 +13,7 @@ import {
   InteriorDemandMode,
   IntersectionData,
   OptimizationDecision,
+  OptimizationStrategy,
   SimulationConfig,
 } from '../types/traffic';
 
@@ -32,10 +33,12 @@ export interface TrafficContextType {
   activeOptimizerSource: 'local' | 'backend';
   primaryForecast: CongestionForecast | null;
 
-  // Multi-Intersection Corridor State (Phase 2)
+  // Multi-Intersection Corridor State (Phase 2 & Stage 4 Strategy Authority)
   corridorState: CorridorState;
   selectedCorridorNodeId: string;
   greenWaveActiveTicks: number;
+  globalStrategy: OptimizationStrategy;
+  nodeStrategies: Record<string, OptimizationStrategy>;
 
   // Single-Intersection & Global Actions
   startSimulation: () => void;
@@ -52,8 +55,10 @@ export interface TrafficContextType {
   checkBackendConnection: () => Promise<boolean>;
   setUseBackendOptimizer: (enabled: boolean) => void;
 
-  // Multi-Intersection Corridor Actions (Phase 2)
+  // Multi-Intersection Corridor Actions (Phase 2 & Stage 4 Strategy Authority)
   setSelectedCorridorNodeId: (intersectionId: string) => void;
+  setGlobalStrategy: (strategy: OptimizationStrategy) => void;
+  setNodeStrategy: (intersectionId: string, strategy: OptimizationStrategy) => void;
   setGreenWaveEnabled: (enabled: boolean) => void;
   updateGreenWaveConfig: (patch: Partial<GreenWaveConfig>) => void;
   setInteriorDemandPolicy: (mode: InteriorDemandMode, customScale?: number) => void;
@@ -91,6 +96,10 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [corridorState, setCorridorState] = useState<CorridorState>(() => corridor.getCorridorState());
   const [selectedCorridorNodeId, setSelectedCorridorNodeIdState] = useState<string>('int-02');
   const [greenWaveActiveTicks, setGreenWaveActiveTicks] = useState<number>(0);
+  const [globalStrategy, setGlobalStrategyState] = useState<OptimizationStrategy>(() => corridor.getStrategy());
+  const [nodeStrategies, setNodeStrategiesState] = useState<Record<string, OptimizationStrategy>>(() =>
+    corridor.getCorridorStrategies()
+  );
 
   // Single authoritative simulation timer loop
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -115,6 +124,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const nextCorridor = corridor.getCorridorState();
     setCorridorState(nextCorridor);
+    setGlobalStrategyState(corridor.getStrategy());
+    setNodeStrategiesState(corridor.getCorridorStrategies());
     if (ticked && nextCorridor.greenWaveEnabled && nextCorridor.coordinatedNodes.length > 0) {
       setGreenWaveActiveTicks((prev) => prev + 1);
     }
@@ -267,6 +278,19 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
+  const setGlobalStrategy = (strategy: OptimizationStrategy) => {
+    engine.setStrategy(strategy);
+    corridor.setStrategy(strategy);
+    syncStateFromEngines(false);
+  };
+
+  const setNodeStrategy = (intersectionId: string, strategy: OptimizationStrategy) => {
+    const updated = corridor.setNodeStrategy(intersectionId, strategy);
+    if (updated) {
+      syncStateFromEngines(false);
+    }
+  };
+
   const setGreenWaveEnabled = (enabled: boolean) => {
     corridor.setGreenWaveEnabled(enabled);
     if (!enabled) {
@@ -335,6 +359,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         corridorState,
         selectedCorridorNodeId,
         greenWaveActiveTicks,
+        globalStrategy,
+        nodeStrategies,
         startSimulation,
         pauseSimulation,
         resetSimulation,
@@ -349,6 +375,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         checkBackendConnection,
         setUseBackendOptimizer,
         setSelectedCorridorNodeId,
+        setGlobalStrategy,
+        setNodeStrategy,
         setGreenWaveEnabled,
         updateGreenWaveConfig,
         setInteriorDemandPolicy,

@@ -13,6 +13,20 @@ export type CongestionStatus = 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL';
 
 export type ControlMode = 'adaptive' | 'fixed' | 'manual';
 
+export type OptimizationStrategy = 'fixed' | 'webster' | 'predictive';
+
+export interface PredictiveOptimizationContext {
+  forecastUsed: boolean;
+  forecastAgeSec: number | null;
+  confidenceWeight: number;
+  nsPredictiveBonus: number;
+  ewPredictiveBonus: number;
+  greenAdjustmentSec: number;
+  nsAxisSlopePerSec: number;
+  ewAxisSlopePerSec: number;
+  fallbackReason?: string | null;
+}
+
 export interface DirectionMetrics {
   direction: Direction;
   label: string;
@@ -60,6 +74,7 @@ export interface OptimizationDecision {
   id: string;
   intersectionId?: string;
   timestamp: string;
+  strategy?: OptimizationStrategy;
   selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
   targetState: SignalState;
   recommendedGreenDuration: number;
@@ -80,6 +95,7 @@ export interface OptimizationDecision {
     starvationDetected: boolean;
     starvingDirection: Direction | null;
   };
+  predictiveContext?: PredictiveOptimizationContext;
   greenWave?: {
     eligible: boolean;
     applied: boolean;
@@ -188,6 +204,7 @@ export interface IntersectionControllerState {
   simulationEpoch: number;
   useBackendOptimizer: boolean;
   activeOptimizerSource: 'local' | 'backend';
+  optimizationStrategy?: OptimizationStrategy;
   comparisonData: DualComparisonState;
   optimizationHistory: OptimizationDecision[];
   activityLogs: AIActivityLogEntry[];
@@ -335,6 +352,8 @@ export interface CorridorState {
   averageWaitTimeOverall: number;
   corridorDiagnostics?: AIActivityLogEntry[];
   forecastSummary?: CorridorForecastSummary | null;
+  optimizationStrategy?: OptimizationStrategy;
+  nodeStrategies?: Record<string, OptimizationStrategy>;
 }
 
 export interface CorridorNodeTelemetry {
@@ -351,6 +370,10 @@ export interface CorridorNodeTelemetry {
   maxGreen: number;
   starvationThreshold: number;
   emergencyDirection: Direction | null;
+  strategy?: OptimizationStrategy;
+  forecast?: CongestionForecast | null;
+  nsAxisSlopePerSec?: number;
+  ewAxisSlopePerSec?: number;
 }
 
 export interface CorridorLinkTelemetry {
@@ -378,6 +401,7 @@ export interface CorridorOptimizationRequest {
 
 export interface IntersectionOptimizationDecision {
   intersectionId: string;
+  strategy?: OptimizationStrategy;
   selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
   recommendedGreenDuration: number;
   congestionStatus: CongestionStatus;
@@ -394,6 +418,7 @@ export interface IntersectionOptimizationDecision {
     ewScore: number;
     starvationThreshold: number;
   };
+  predictiveContext?: PredictiveOptimizationContext;
 }
 
 export type SafetyViolationCode =

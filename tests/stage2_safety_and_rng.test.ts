@@ -153,7 +153,7 @@ runTest('Emergency preemption overrides unsafe backend proposal and transitions 
     targetState: 'NORTH_SOUTH_GREEN',
     recommendedGreenDuration: 30,
   });
-  const accepted = ctrl.applyExternalBackendRecommendation(badDecision, 1, ctrl.simulationEpoch);
+  const accepted = ctrl.applyExternalBackendRecommendation(badDecision, ctrl.simulationSecond, ctrl.simulationEpoch);
   assertEqual(accepted, false, 'Backend proposal opposing emergency must be rejected');
   assert(ctrl.getSafetyRejections().length >= 1, 'Safety rejection must be logged');
   assert(

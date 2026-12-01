@@ -17,11 +17,13 @@ import {
   InternalVehicleRecord,
   IntersectionControllerState,
   OptimizationDecision,
+  OptimizationStrategy,
   SimulationConfig,
 } from '../types/traffic';
 import { backendClient, BackendPredictionRequest } from '../services/backendClient';
 import { DepartureOutcome, IntersectionController } from './intersectionController';
 import { maxRiskLevel } from './predictionEngine';
+import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
 export interface CorridorLinkConfig {
   id: string;
@@ -47,6 +49,7 @@ export interface CorridorCoordinatorOptions {
   interiorCorridorScale?: number;
   greenWaveEnabled?: boolean;
   greenWaveConfig?: Partial<Omit<GreenWaveConfig, 'enabled'>>;
+  strategy?: OptimizationStrategy;
 }
 
 export interface DetectedPlatoon {
@@ -130,10 +133,13 @@ export class CorridorCoordinator {
   private greenWaveConfig: GreenWaveConfig;
   private activeCoordinatedNodes: string[] = [];
 
-  // Batched Backend Integration State
+  // Batched Backend Integration State & Stage 4 Strategy Identity
   public useBackendOptimizer: boolean = true;
   public activeOptimizerSource: 'local' | 'backend' = 'local';
-  private isCorridorBackendCallPending: boolean = false;
+  private strategy: OptimizationStrategy = 'webster';
+  private corridorRequestSequence: number = 0;
+  private activeCorridorRequestToken: number | null = null;
+  private lastAcceptedCorridorDispatchSimSec: number = -1;
   private lastCorridorDispatchSimSec: number = -10;
   private isCorridorPredictionCallPending: boolean = false;
   private lastCorridorPredictionSimSec: number = -10;
@@ -159,6 +165,7 @@ export class CorridorCoordinator {
     const enableReverseLinks = options.enableReverseLinks ?? true;
 
     this.greenWaveEnabled = options.greenWaveEnabled ?? false;
+    this.strategy = options.strategy ?? 'webster';
     this.greenWaveConfig = {
       enabled: this.greenWaveEnabled,
       progressionSpeedMps: Math.max(1, options.greenWaveConfig?.progressionSpeedMps ?? nominalSpeedMps),
@@ -198,6 +205,7 @@ export class CorridorCoordinator {
         },
         externalBackendControl: true,
         corridorApproachArrivalScale: isInterior ? this.demandPolicy.interiorCorridorScale : 1.0,
+        strategy: this.strategy,
       });
       this.controllers.set(node.id, controller);
     });
@@ -547,27 +555,35 @@ export class CorridorCoordinator {
   }
 
   /**
-   * Assembles one batched telemetry payload for all three intersections and dispatches
+   * Assembles one batched telemetry payload for all corridor intersections and dispatches
    * asynchronously to POST /api/corridor/optimize. Enforces throttling (>= 2s),
-   * dedicated corridor in-flight locking, epoch verification, and staleness checks.
+   * request token isolation, per-node epoch & strategyVersion checks, and 0..6s staleness bounds.
    */
   private dispatchAsyncCorridorOptimization(): void {
     if (!this.useBackendOptimizer) return;
     if (this.corridorSecond - this.lastCorridorDispatchSimSec < 2) return;
-    if (this.isCorridorBackendCallPending || backendClient.hasCorridorRequestInFlight()) return;
+    if (this.activeCorridorRequestToken !== null || backendClient.hasCorridorRequestInFlight()) return;
 
+    const requestToken = ++this.corridorRequestSequence;
     const requestEpoch = this.corridorEpoch;
     const dispatchSimSec = this.corridorSecond;
     this.lastCorridorDispatchSimSec = dispatchSimSec;
+    this.activeCorridorRequestToken = requestToken;
 
     const capturedNodeEpochs = new Map<string, number>();
+    const capturedNodeStrategyVersions = new Map<string, number>();
+    const capturedNodeStrategies = new Map<string, OptimizationStrategy>();
     const nodeTelemetry: CorridorNodeTelemetry[] = [];
 
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
       if (!ctrl) return;
 
+      const nodeStrategy = ctrl.getStrategy();
       capturedNodeEpochs.set(id, ctrl.simulationEpoch);
+      capturedNodeStrategyVersions.set(id, ctrl.strategyVersion);
+      capturedNodeStrategies.set(id, nodeStrategy);
+
       const approaches = ctrl.intersection.approaches;
       const nsVehicles = approaches.north.vehicleCount + approaches.south.vehicleCount;
       const ewVehicles = approaches.east.vehicleCount + approaches.west.vehicleCount;
@@ -575,6 +591,11 @@ export class CorridorCoordinator {
       const ewDensity = Math.round((approaches.east.trafficDensity + approaches.west.trafficDensity) / 2);
       const nsMaxWaitTime = Math.max(approaches.north.currentWaitTime, approaches.south.currentWaitTime);
       const ewMaxWaitTime = Math.max(approaches.east.currentWaitTime, approaches.west.currentWaitTime);
+
+      const slopes =
+        nodeStrategy === 'predictive'
+          ? computeDirectionalQueueSlopes(ctrl.getTelemetryHistory())
+          : undefined;
 
       nodeTelemetry.push({
         intersectionId: id,
@@ -590,6 +611,14 @@ export class CorridorCoordinator {
         maxGreen: ctrl.config.maxGreenTime,
         starvationThreshold: ctrl.config.starvationThreshold,
         emergencyDirection: ctrl.intersection.emergencyDirection,
+        strategy: nodeStrategy,
+        ...(nodeStrategy === 'predictive'
+          ? {
+              forecast: ctrl.getForecast(),
+              nsAxisSlopePerSec: slopes?.nsAxisSlopePerSec,
+              ewAxisSlopePerSec: slopes?.ewAxisSlopePerSec,
+            }
+          : {}),
       });
     });
 
@@ -636,34 +665,38 @@ export class CorridorCoordinator {
       intersections: nodeTelemetry,
     };
 
-    this.isCorridorBackendCallPending = true;
-
     backendClient
       .requestCorridorOptimization(req)
       .then((res) => {
-        // Discard responses belonging to a prior simulation epoch (e.g. reset happened in flight)
-        if (this.corridorEpoch !== requestEpoch) {
+        if (this.corridorEpoch !== requestEpoch || this.activeCorridorRequestToken !== requestToken) {
           return;
         }
 
-        // Discard stale responses if simulation time drifted past the freshness window (> 6s)
-        if (Math.abs(this.corridorSecond - dispatchSimSec) > 6) {
+        const age = this.corridorSecond - dispatchSimSec;
+        if (!Number.isFinite(age) || age < 0 || age > 6) {
           this.logCorridorDiagnostic(
             'SIMULATION_EVENT',
             'Discarded Stale Corridor Response',
-            `Batched response dispatched at t=${dispatchSimSec}s arrived too late at t=${this.corridorSecond}s; keeping fresh local evaluation.`,
+            `Batched response dispatched at t=${dispatchSimSec}s arrived outside freshness window at t=${this.corridorSecond}s; keeping fresh local evaluation.`,
             'warning'
           );
           return;
         }
 
+        if (
+          this.lastAcceptedCorridorDispatchSimSec >= 0 &&
+          dispatchSimSec < this.lastAcceptedCorridorDispatchSimSec
+        ) {
+          return;
+        }
+
         if (!res) {
-          // Backend offline, timed out, or malformed response -> fallback locally per node
           this.orderedNodeIds.forEach((id) => {
             const ctrl = this.controllers.get(id);
             const nodeEpoch = capturedNodeEpochs.get(id);
+            const nodeStrategyVer = capturedNodeStrategyVersions.get(id);
             if (ctrl && nodeEpoch !== undefined) {
-              ctrl.clearExternalBackendRecommendation(nodeEpoch);
+              ctrl.clearExternalBackendRecommendation(nodeEpoch, nodeStrategyVer);
             }
           });
           this.activeCoordinatedNodes = [];
@@ -678,24 +711,35 @@ export class CorridorCoordinator {
           const id = telemetry.intersectionId;
           const ctrl = this.controllers.get(id);
           const nodeEpoch = capturedNodeEpochs.get(id);
-          if (!ctrl || nodeEpoch === undefined) return;
+          const nodeStrategyVer = capturedNodeStrategyVersions.get(id);
+          const expectedNodeStrategy = capturedNodeStrategies.get(id);
+          if (!ctrl || nodeEpoch === undefined || nodeStrategyVer === undefined || !expectedNodeStrategy) {
+            return;
+          }
 
           const nodeDecision = res.decisions?.[id];
           if (
             nodeDecision &&
             nodeDecision.intersectionId === id &&
+            (nodeDecision.strategy === 'fixed' ||
+              nodeDecision.strategy === 'webster' ||
+              nodeDecision.strategy === 'predictive') &&
+            nodeDecision.strategy === expectedNodeStrategy &&
             (nodeDecision.selectedPhase === 'NORTH_SOUTH' || nodeDecision.selectedPhase === 'EAST_WEST') &&
             nodeDecision.recommendedGreenDuration > 0
           ) {
-            const gwApplied = Boolean(this.greenWaveEnabled && !ctrl.intersection.emergencyActive && nodeDecision.greenWaveApplied);
-            if (gwApplied) {
-              coordinatedSet.push(id);
-            }
+            const gwApplied = Boolean(
+              this.greenWaveEnabled &&
+                ctrl.getStrategy() !== 'fixed' &&
+                !ctrl.intersection.emergencyActive &&
+                nodeDecision.greenWaveApplied
+            );
 
             const decision: OptimizationDecision = {
-              id: `opt-corridor-${id}-${Date.now()}`,
+              id: `opt-corridor-${id}-t${dispatchSimSec}-r${requestToken}`,
               intersectionId: id,
               timestamp: new Date().toLocaleTimeString(),
+              strategy: nodeDecision.strategy,
               selectedPhase: nodeDecision.selectedPhase,
               targetState: nodeDecision.selectedPhase === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN',
               recommendedGreenDuration: nodeDecision.recommendedGreenDuration,
@@ -726,6 +770,7 @@ export class CorridorCoordinator {
                     : 'south'
                   : null,
               },
+              ...(nodeDecision.predictiveContext ? { predictiveContext: nodeDecision.predictiveContext } : {}),
               greenWave: {
                 eligible: Boolean(nodeDecision.greenWaveEligible),
                 applied: gwApplied,
@@ -737,39 +782,52 @@ export class CorridorCoordinator {
               },
             };
 
-            if (ctrl.applyExternalBackendRecommendation(decision, dispatchSimSec, nodeEpoch)) {
+            if (
+              ctrl.applyExternalBackendRecommendation(
+                decision,
+                dispatchSimSec,
+                nodeEpoch,
+                nodeStrategyVer
+              )
+            ) {
               appliedCount += 1;
+              if (gwApplied) {
+                coordinatedSet.push(id);
+              }
             }
           } else {
-            // Missing or invalid decision for this node -> clear cache and fall back locally
-            ctrl.clearExternalBackendRecommendation(nodeEpoch);
+            ctrl.clearExternalBackendRecommendation(nodeEpoch, nodeStrategyVer);
             this.logCorridorDiagnostic(
               'OPTIMIZATION_CYCLE',
               `Fallback Activated for ${id}`,
-              `Batched backend response omitted valid decision for ${id}; local deterministic optimizer retained for this intersection.`,
+              `Batched backend response omitted or mismatched valid decision for ${id}; local deterministic optimizer retained for this intersection.`,
               'warning',
               id
             );
             ctrl.logActivity(
               'OPTIMIZATION_CYCLE',
-              'Local Fallback Active (Missing Node Decision)',
-              `Batched backend response did not include decision for ${id}. Continuing with local deterministic rules.`,
+              'Local Fallback Active (Node Fallback)',
+              `Batched backend response could not be applied to ${id}. Continuing with local deterministic rules.`,
               { intersectionId: id, source: 'local' },
               'warning'
             );
           }
         });
 
+        if (appliedCount > 0) {
+          this.lastAcceptedCorridorDispatchSimSec = dispatchSimSec;
+        }
         this.activeCoordinatedNodes = coordinatedSet;
         this.activeOptimizerSource = appliedCount > 0 ? 'backend' : 'local';
       })
       .catch(() => {
-        if (this.corridorEpoch === requestEpoch) {
+        if (this.corridorEpoch === requestEpoch && this.activeCorridorRequestToken === requestToken) {
           this.orderedNodeIds.forEach((id) => {
             const ctrl = this.controllers.get(id);
             const nodeEpoch = capturedNodeEpochs.get(id);
+            const nodeStrategyVer = capturedNodeStrategyVersions.get(id);
             if (ctrl && nodeEpoch !== undefined) {
-              ctrl.clearExternalBackendRecommendation(nodeEpoch);
+              ctrl.clearExternalBackendRecommendation(nodeEpoch, nodeStrategyVer);
             }
           });
           this.activeCoordinatedNodes = [];
@@ -777,7 +835,9 @@ export class CorridorCoordinator {
         }
       })
       .finally(() => {
-        this.isCorridorBackendCallPending = false;
+        if (this.activeCorridorRequestToken === requestToken) {
+          this.activeCorridorRequestToken = null;
+        }
       });
   }
 
@@ -947,6 +1007,8 @@ export class CorridorCoordinator {
     this.corridorEpoch += 1;
     this.corridorSecond = 0;
     this.lastCorridorDispatchSimSec = -10;
+    this.lastAcceptedCorridorDispatchSimSec = -1;
+    this.activeCorridorRequestToken = null;
     this.lastCorridorPredictionSimSec = -10;
     this.isCorridorPredictionCallPending = false;
     this.diagnosticSequence = 0;
@@ -954,9 +1016,7 @@ export class CorridorCoordinator {
     this.activeCoordinatedNodes = [];
     this.corridorDiagnostics = [];
 
-    if (!backendClient.hasCorridorRequestInFlight()) {
-      this.isCorridorBackendCallPending = false;
-    }
+    backendClient.invalidateCorridorOptimizationRequest();
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -998,6 +1058,9 @@ export class CorridorCoordinator {
     this.useBackendOptimizer = enabled;
     if (!enabled) {
       this.activeOptimizerSource = 'local';
+      this.activeCorridorRequestToken = null;
+      this.lastAcceptedCorridorDispatchSimSec = -1;
+      backendClient.invalidateCorridorOptimizationRequest();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -1008,6 +1071,59 @@ export class CorridorCoordinator {
         }
       }
     });
+  }
+
+  public getStrategy(): OptimizationStrategy {
+    return this.strategy;
+  }
+
+  public getCorridorStrategies(): Record<string, OptimizationStrategy> {
+    const strategies: Record<string, OptimizationStrategy> = {};
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (ctrl) {
+        strategies[id] = ctrl.getStrategy();
+      }
+    });
+    return strategies;
+  }
+
+  public setStrategy(nextStrategy: OptimizationStrategy): void {
+    if (nextStrategy !== 'fixed' && nextStrategy !== 'webster' && nextStrategy !== 'predictive') {
+      return;
+    }
+    this.strategy = nextStrategy;
+    this.activeCorridorRequestToken = null;
+    this.lastAcceptedCorridorDispatchSimSec = -1;
+    this.lastCorridorDispatchSimSec = -10;
+    this.activeOptimizerSource = 'local';
+    backendClient.invalidateCorridorOptimizationRequest();
+
+    this.orderedNodeIds.forEach((id) => {
+      this.controllers.get(id)?.setStrategy(nextStrategy);
+    });
+
+    this.logCorridorDiagnostic(
+      'SIMULATION_EVENT',
+      `Corridor Strategy Changed to ${nextStrategy.toUpperCase()}`,
+      `Corridor nodes updated to ${nextStrategy} without resetting queues, clocks, or clearance intervals.`,
+      'info'
+    );
+  }
+
+  public setNodeStrategy(intersectionId: string, nextStrategy: OptimizationStrategy): boolean {
+    if (nextStrategy !== 'fixed' && nextStrategy !== 'webster' && nextStrategy !== 'predictive') {
+      return false;
+    }
+    const ctrl = this.controllers.get(intersectionId);
+    if (!ctrl) return false;
+
+    ctrl.setStrategy(nextStrategy);
+    this.activeCorridorRequestToken = null;
+    this.lastAcceptedCorridorDispatchSimSec = -1;
+    this.lastCorridorDispatchSimSec = -10;
+    backendClient.invalidateCorridorOptimizationRequest();
+    return true;
   }
 
   public triggerEmergency(intersectionId: string, direction: Direction): void {
@@ -1201,6 +1317,8 @@ export class CorridorCoordinator {
       averageWaitTimeOverall: totalVehiclesServed > 0 ? Math.round(weightedWaitSum / totalVehiclesServed) : 0,
       corridorDiagnostics: [...this.corridorDiagnostics],
       forecastSummary,
+      optimizationStrategy: this.strategy,
+      nodeStrategies: this.getCorridorStrategies(),
     };
   }
 }

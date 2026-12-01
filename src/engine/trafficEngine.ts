@@ -7,6 +7,7 @@ import {
   IntersectionControllerState,
   IntersectionData,
   OptimizationDecision,
+  OptimizationStrategy,
   SimulationConfig,
   TrafficTelemetrySample,
   Vehicle,
@@ -75,6 +76,18 @@ export class TrafficSimulationEngine {
 
   public set activeOptimizerSource(source: 'local' | 'backend') {
     this.primaryController.activeOptimizerSource = source;
+  }
+
+  public getStrategy(): OptimizationStrategy {
+    return this.primaryController.getStrategy();
+  }
+
+  public getStrategyVersion(): number {
+    return this.primaryController.getStrategyVersion();
+  }
+
+  public setStrategy(strategy: OptimizationStrategy): void {
+    this.primaryController.setStrategy(strategy);
   }
 
   public get intersection(): IntersectionData {

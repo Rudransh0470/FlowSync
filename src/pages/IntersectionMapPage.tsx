@@ -4,6 +4,8 @@ import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalytics
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
 import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
+import { StrategySelectorPanel } from '../components/corridor/StrategySelectorPanel';
+import { isPredictivePanelRelevant } from '../components/corridor/StrategyStatusBadge';
 import { PredictiveForecastPanel } from '../components/analytics/PredictiveForecastPanel';
 import { IntersectionCanvas } from '../components/intersection/IntersectionCanvas';
 import { useTraffic } from '../context/TrafficContext';
@@ -15,6 +17,8 @@ export const IntersectionMapPage: React.FC = () => {
     simulationSpeed,
     backendStatus,
     useBackendOptimizer,
+    globalStrategy,
+    nodeStrategies,
     startSimulation,
     pauseSimulation,
     stepSimulationOnce,
@@ -29,6 +33,8 @@ export const IntersectionMapPage: React.FC = () => {
     backendStatus === 'connected' &&
     useBackendOptimizer &&
     corridorState.activeOptimizerSource === 'backend';
+
+  const showPredictivePanel = isPredictivePanelRelevant(globalStrategy, nodeStrategies);
 
   return (
     <div className="rounded-2xl bg-[#F7F7F2] text-[#292E2A] border border-[#EAECE6] p-4 sm:p-6 space-y-6">
@@ -129,6 +135,9 @@ export const IntersectionMapPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Optimization Strategy Selector (Global + Per-Intersection Overrides) */}
+      <StrategySelectorPanel />
+
       {/* Live 3-Intersection Corridor Network & Directed Transit Buffers */}
       <CorridorNetworkView />
 
@@ -141,8 +150,8 @@ export const IntersectionMapPage: React.FC = () => {
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />
 
-      {/* Deterministic Multi-Horizon Predictive Congestion Forecast */}
-      <PredictiveForecastPanel />
+      {/* Deterministic Multi-Horizon Predictive Congestion Forecast (Predictive Mode Only) */}
+      {showPredictivePanel && <PredictiveForecastPanel />}
 
       {/* Optional Single-Intersection Reference Canvas Toggle */}
       <div className="p-4 rounded-2xl bg-white border border-[#EAECE6] shadow-sm space-y-3">

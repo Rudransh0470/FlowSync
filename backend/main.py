@@ -17,6 +17,13 @@ try:
         compute_congestion_forecast,
         compute_corridor_forecasts,
     )
+    from services.predictive_optimizer import (
+        ApproachSnapshot,
+        OptimizationStrategy,
+        PredictiveOptimizationContextModel,
+        StrategyOptimizationInputPayload,
+        evaluate_strategy_optimization,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -29,6 +36,13 @@ except ImportError:
         CorridorForecastResponse,
         compute_congestion_forecast,
         compute_corridor_forecasts,
+    )
+    from backend.services.predictive_optimizer import (
+        ApproachSnapshot,
+        OptimizationStrategy,
+        PredictiveOptimizationContextModel,
+        StrategyOptimizationInputPayload,
+        evaluate_strategy_optimization,
     )
 
 app = FastAPI(
@@ -60,12 +74,26 @@ class OptimizationRequest(BaseModel):
     minGreen: Optional[int] = Field(10, ge=1, description="Minimum green duration constraint in seconds")
     maxGreen: Optional[int] = Field(60, ge=1, description="Maximum green duration constraint in seconds")
     starvationThreshold: Optional[int] = Field(50, ge=1, description="Wait time threshold for anti-starvation override")
+    strategy: OptimizationStrategy = Field("webster", description="Optimization strategy: fixed, webster, or predictive")
+    phaseElapsed: Optional[int] = Field(None, ge=0, description="Seconds elapsed in current active phase")
+    targetPhase: Optional[str] = Field(None, description="Target green phase when in clearance")
+    simulationSecond: Optional[int] = Field(None, ge=0, description="Simulation clock second when telemetry captured")
+    forecast: Optional[CongestionForecastResponse] = Field(None, description="Optional Stage 3 forecast payload")
+    nsAxisSlopePerSec: Optional[float] = Field(None, description="Optional NS directional queue slope (veh/s)")
+    ewAxisSlopePerSec: Optional[float] = Field(None, description="Optional EW directional queue slope (veh/s)")
 
     @field_validator("currentPhase")
     @classmethod
     def validate_opt_current_phase(cls, v: str) -> str:
         if v not in VALID_SIGNAL_PHASES:
             raise ValueError(f"Unsupported currentPhase '{v}'. Must be one of {sorted(VALID_SIGNAL_PHASES)}")
+        return v
+
+    @field_validator("targetPhase")
+    @classmethod
+    def validate_opt_target_phase(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in VALID_SIGNAL_PHASES:
+            raise ValueError(f"Unsupported targetPhase '{v}'. Must be one of {sorted(VALID_SIGNAL_PHASES)}")
         return v
 
 
@@ -76,12 +104,14 @@ class OptimizationMetrics(BaseModel):
 
 
 class OptimizationResponse(BaseModel):
+    strategy: Optional[OptimizationStrategy] = None
     selectedPhase: str
     recommendedGreenDuration: int
     congestionStatus: str
     reason: str
     algorithm: str
     metrics: OptimizationMetrics
+    predictiveContext: Optional[PredictiveOptimizationContextModel] = None
 
 
 class CorridorNodeTelemetry(BaseModel):
@@ -100,6 +130,10 @@ class CorridorNodeTelemetry(BaseModel):
     emergencyDirection: Optional[Literal["north", "south", "east", "west"]] = Field(
         None, description="Active emergency preemption direction if any"
     )
+    strategy: OptimizationStrategy = Field("webster", description="Per-intersection active strategy")
+    forecast: Optional[CongestionForecastResponse] = Field(None, description="Optional Stage 3 forecast for predictive strategy")
+    nsAxisSlopePerSec: Optional[float] = Field(None, description="Optional NS axis queue slope (veh/s)")
+    ewAxisSlopePerSec: Optional[float] = Field(None, description="Optional EW axis queue slope (veh/s)")
 
     @field_validator("intersectionId")
     @classmethod
@@ -165,6 +199,7 @@ class CorridorOptimizationRequest(BaseModel):
 
 class IntersectionOptimizationDecision(BaseModel):
     intersectionId: str
+    strategy: Optional[OptimizationStrategy] = None
     selectedPhase: Literal["NORTH_SOUTH", "EAST_WEST"]
     recommendedGreenDuration: int
     congestionStatus: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
@@ -177,6 +212,7 @@ class IntersectionOptimizationDecision(BaseModel):
     suppressionReason: Optional[str] = None
     reason: str
     metrics: OptimizationMetrics
+    predictiveContext: Optional[PredictiveOptimizationContextModel] = None
 
 
 class CorridorMetricsSummary(BaseModel):
@@ -202,8 +238,8 @@ def evaluate_single_intersection_optimization(
 ) -> OptimizationResponse:
     """
     Core deterministic rule-based traffic signal optimization logic.
-    Shared by both single-intersection (/api/optimize) and batched corridor (/api/corridor/optimize) endpoints.
-    Each intersection is evaluated strictly from its own local metrics.
+    Routes 'fixed' and 'predictive' requests via Step 1 predictive_optimizer while preserving
+    the exact Webster heuristic baseline when strategy='webster' (default).
     """
     min_green = req.minGreen if req.minGreen is not None else 10
     max_green = req.maxGreen if req.maxGreen is not None else 60
@@ -211,6 +247,69 @@ def evaluate_single_intersection_optimization(
         max_green = min_green
 
     starvation_threshold = req.starvationThreshold if req.starvationThreshold is not None else 50
+    active_strategy: OptimizationStrategy = req.strategy or "webster"
+
+    if active_strategy in ("fixed", "predictive"):
+        ns_n = req.nsVehicles // 2
+        ns_s = req.nsVehicles - ns_n
+        ew_e = req.ewVehicles // 2
+        ew_w = req.ewVehicles - ew_e
+
+        strategy_input = StrategyOptimizationInputPayload(
+            strategy=active_strategy,
+            north=ApproachSnapshot(vehicleCount=ns_n, trafficDensity=req.nsDensity, currentWaitTime=req.nsMaxWaitTime),
+            south=ApproachSnapshot(vehicleCount=ns_s, trafficDensity=req.nsDensity, currentWaitTime=req.nsMaxWaitTime),
+            east=ApproachSnapshot(vehicleCount=ew_e, trafficDensity=req.ewDensity, currentWaitTime=req.ewMaxWaitTime),
+            west=ApproachSnapshot(vehicleCount=ew_w, trafficDensity=req.ewDensity, currentWaitTime=req.ewMaxWaitTime),
+            currentPhase=req.currentPhase,  # type: ignore[arg-type]
+            targetPhase=req.targetPhase,  # type: ignore[arg-type]
+            phaseElapsed=req.phaseElapsed if req.phaseElapsed is not None else min_green,
+            simulationSecond=req.simulationSecond if req.simulationSecond is not None else 0,
+            minGreen=min_green,
+            maxGreen=max_green,
+            starvationThreshold=starvation_threshold,
+            emergencyDirection=emergency_direction,  # type: ignore[arg-type]
+            forecast=req.forecast,
+            nsAxisSlopePerSec=req.nsAxisSlopePerSec,
+            ewAxisSlopePerSec=req.ewAxisSlopePerSec,
+        )
+        strat_res = evaluate_strategy_optimization(strategy_input)
+
+        safe_selected, safe_green, safe_congestion, safety_report = enforce_safe_decision_bounds(
+            selected_phase=strat_res.selectedPhase,
+            recommended_green_duration=strat_res.recommendedGreenDuration,
+            congestion_status=strat_res.congestionStatus,
+            current_phase=req.currentPhase,
+            min_green=min_green,
+            max_green=max_green,
+            starvation_threshold=starvation_threshold,
+            ns_max_wait=req.nsMaxWaitTime,
+            ew_max_wait=req.ewMaxWaitTime,
+            emergency_direction=emergency_direction,  # type: ignore[arg-type]
+        )
+        reason_out = strat_res.reason
+        if safety_report.corrected:
+            reason_out = f"{reason_out} [SAFETY GUARD ADJUSTED: {'; '.join(safety_report.violations)}]"
+
+        algo_label = (
+            "Deterministic Fixed-Time Primary Proposal (Validated Safety Gate)"
+            if active_strategy == "fixed"
+            else "Deterministic Predictive Adaptive Optimizer (Forecast-Weighted Heuristic, No ML)"
+        )
+        return OptimizationResponse(
+            strategy=active_strategy,
+            selectedPhase=safe_selected,
+            recommendedGreenDuration=safe_green,
+            congestionStatus=safe_congestion,
+            reason=reason_out,
+            algorithm=algo_label,
+            metrics=OptimizationMetrics(
+                nsScore=float(strat_res.nsScore),
+                ewScore=float(strat_res.ewScore),
+                starvationThreshold=float(starvation_threshold),
+            ),
+            predictiveContext=strat_res.predictiveContext,
+        )
 
     # Calculate composite demand scores from this node's local telemetry only
     ns_score = round(req.nsVehicles * 2.0 + req.nsDensity * 0.5 + req.nsMaxWaitTime * 1.5)
@@ -316,6 +415,7 @@ def evaluate_single_intersection_optimization(
         reason = f"{reason} [SAFETY GUARD ADJUSTED: {'; '.join(safety_report.violations)}]"
 
     return OptimizationResponse(
+        strategy=active_strategy,
         selectedPhase=safe_selected,
         recommendedGreenDuration=safe_green,
         congestionStatus=safe_congestion,
@@ -424,9 +524,15 @@ def optimize_corridor(req: CorridorOptimizationRequest):
             minGreen=min_green,
             maxGreen=max_green,
             starvationThreshold=starvation_threshold,
+            strategy=node.strategy,
+            phaseElapsed=node.phaseTimeElapsed,
+            simulationSecond=req.simulationSecond,
+            forecast=node.forecast,
+            nsAxisSlopePerSec=node.nsAxisSlopePerSec,
+            ewAxisSlopePerSec=node.ewAxisSlopePerSec,
         )
 
-        # Independent local optimization baseline
+        # Independent local optimization baseline under active per-node strategy
         base_result = evaluate_single_intersection_optimization(
             single_req,
             emergency_direction=node.emergencyDirection
@@ -448,7 +554,9 @@ def optimize_corridor(req: CorridorOptimizationRequest):
         recommended_green = base_result.recommendedGreenDuration
         reason = base_result.reason
 
-        if not req.greenWaveEnabled:
+        if node.strategy == "fixed":
+            suppression_reason = "Fixed-Time strategy active; green-wave progression skipped"
+        elif not req.greenWaveEnabled:
             suppression_reason = "Green-wave synchronization disabled"
         elif node.emergencyDirection is not None:
             suppression_reason = f"Emergency preemption active on {node.emergencyDirection.upper()}"
@@ -554,6 +662,7 @@ def optimize_corridor(req: CorridorOptimizationRequest):
 
         decisions[node.intersectionId] = IntersectionOptimizationDecision(
             intersectionId=node.intersectionId,
+            strategy=node.strategy,
             selectedPhase=validated_phase,
             recommendedGreenDuration=validated_green,
             congestionStatus=validated_congestion,
@@ -566,6 +675,7 @@ def optimize_corridor(req: CorridorOptimizationRequest):
             suppressionReason=suppression_reason,
             reason=reason,
             metrics=base_result.metrics,
+            predictiveContext=base_result.predictiveContext,
         )
 
         total_node_veh = node.nsVehicles + node.ewVehicles

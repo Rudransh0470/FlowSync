@@ -9,6 +9,7 @@ import {
   IntersectionControllerState,
   IntersectionData,
   OptimizationDecision,
+  OptimizationStrategy,
   SafetyRejectionRecord,
   SafetyValidationResult,
   SignalState,
@@ -18,10 +19,10 @@ import {
   Vehicle,
 } from '../types/traffic';
 import { backendClient, BackendOptimizationRequest } from '../services/backendClient';
-import { runAdaptiveOptimization } from './adaptiveOptimizer';
 import { DeterministicTrafficArrivals } from './arrivalGenerator';
 import { FixedTimeController, FixedTimePlan } from './fixedTimeController';
 import { PredictiveCongestionEngine } from './predictionEngine';
+import { computeDirectionalQueueSlopes, evaluateStrategyOptimization } from './predictiveOptimizer';
 import { getDirectionLights, verifySignalSafety } from './safetyStateMachine';
 import {
   createSafetyRejectionRecord,
@@ -40,6 +41,7 @@ export interface IntersectionControllerOptions {
   fixedPlan?: Partial<FixedTimePlan>;
   externalBackendControl?: boolean;
   corridorApproachArrivalScale?: number;
+  strategy?: OptimizationStrategy;
 }
 
 export interface IntersectionStepOptions {
@@ -67,14 +69,24 @@ export class IntersectionController {
   public config: SimulationConfig;
   public simulationSecond: number = 0;
 
-  // Backend Optimization Integration
-  public useBackendOptimizer: boolean = true;
+  // Backend Optimization Integration & Stage 4 Strategy Authority
+  private _useBackendOptimizer: boolean = true;
   public activeOptimizerSource: 'local' | 'backend' = 'local';
   public simulationEpoch: number = 0;
+  private strategy: OptimizationStrategy = 'webster';
+  public strategyVersion: number = 0;
+  private lastAcceptedBackendDispatchSimSec: number = -1;
   private readonly externalBackendControl: boolean;
   private corridorApproachArrivalScale: number;
-  private cachedBackendRecommendation: { decision: OptimizationDecision; dispatchSimSec: number } | null = null;
-  private isBackendCallPending: boolean = false;
+  private cachedBackendRecommendation: {
+    decision: OptimizationDecision;
+    dispatchSimSec: number;
+    epoch: number;
+    strategyVersion: number;
+    strategy: OptimizationStrategy;
+  } | null = null;
+  private backendRequestSequence: number = 0;
+  private activeBackendRequestToken: number | null = null;
   private lastBackendDispatchSimSec: number = -10;
 
   // Separate traffic flow accounting per benchmark mode
@@ -140,6 +152,7 @@ export class IntersectionController {
     this.arrivalSeed = options.arrivalSeed ?? 4242;
     this.externalBackendControl = options.externalBackendControl ?? false;
     this.corridorApproachArrivalScale = Math.min(1, Math.max(0, options.corridorApproachArrivalScale ?? 1.0));
+    this.strategy = options.strategy ?? 'webster';
 
     const customConfig = options.config;
     this.config = {
@@ -254,25 +267,142 @@ export class IntersectionController {
     this.corridorApproachArrivalScale = Math.min(1, Math.max(0, scale));
   }
 
+  public get useBackendOptimizer(): boolean {
+    return this._useBackendOptimizer;
+  }
+
+  public set useBackendOptimizer(enabled: boolean) {
+    this._useBackendOptimizer = enabled;
+    if (!enabled) {
+      this.invalidateBackendCache();
+    }
+  }
+
+  private invalidateBackendCache(): void {
+    this.cachedBackendRecommendation = null;
+    this.lastAcceptedBackendDispatchSimSec = -1;
+    this.activeBackendRequestToken = null;
+    this.activeOptimizerSource = 'local';
+    if (!this.externalBackendControl) {
+      backendClient.invalidateOptimizationRequest();
+    }
+  }
+
+  public getStrategy(): OptimizationStrategy {
+    return this.strategy;
+  }
+
+  public getStrategyVersion(): number {
+    return this.strategyVersion;
+  }
+
   /**
-   * Accepts an externally dispatched backend recommendation (e.g., from a batched corridor request).
-   * Enforces simulation epoch and node ID matching so stale or mismatched responses are discarded.
+   * Switches active optimization strategy without resetting simulationSecond, queues,
+   * telemetry history, metrics, active phases, or mandatory clearance timers.
+   * Increments strategyVersion and invalidates any in-flight/cached backend decisions.
    */
-  public applyExternalBackendRecommendation(
+  public setStrategy(nextStrategy: OptimizationStrategy): void {
+    if (nextStrategy !== 'fixed' && nextStrategy !== 'webster' && nextStrategy !== 'predictive') {
+      return;
+    }
+    if (nextStrategy === this.strategy) {
+      return;
+    }
+
+    const previousStrategy = this.strategy;
+    this.strategy = nextStrategy;
+    this.strategyVersion += 1;
+    this.cachedBackendRecommendation = null;
+    this.lastAcceptedBackendDispatchSimSec = -1;
+    this.activeBackendRequestToken = null;
+    this.lastBackendDispatchSimSec = -10;
+    this.activeOptimizerSource = 'local';
+
+    if (!this.externalBackendControl) {
+      backendClient.invalidateOptimizationRequest();
+    }
+
+    this.logActivity(
+      'SIMULATION_EVENT',
+      `Optimization Strategy Changed to ${nextStrategy.toUpperCase()}`,
+      `Switched active control strategy from ${previousStrategy} to ${nextStrategy} at T+${this.simulationSecond}s without resetting queues or clearances.`,
+      {
+        intersectionId: this.id,
+        strategy: nextStrategy,
+        strategyVersion: this.strategyVersion,
+      },
+      'info'
+    );
+  }
+
+  private evaluateLocalStrategyDecision(currentPhase: SignalState): OptimizationDecision {
+    return evaluateStrategyOptimization(this.strategy, {
+      intersectionId: this.id,
+      approaches: this.intersection.approaches,
+      currentPhase,
+      targetPhase: this.intersection.targetPhase,
+      phaseElapsed: this.intersection.phaseTimeElapsed,
+      config: this.config,
+      emergencyDirection: this.intersection.emergencyDirection,
+      simulationSecond: this.simulationSecond,
+      forecast: this.predictionEngine.getLatestForecast(),
+      history: this.predictionEngine.getRollingHistory(),
+    });
+  }
+
+  private acceptBackendRecommendation(
     decision: OptimizationDecision,
     dispatchSimSec: number,
-    expectedEpoch: number
+    expectedEpoch: number,
+    expectedStrategyVersion: number | undefined,
+    source: 'backend' | 'corridor'
   ): boolean {
+    if (!this.useBackendOptimizer) {
+      return false;
+    }
     if (this.simulationEpoch !== expectedEpoch) {
       return false;
     }
+    if (expectedStrategyVersion !== undefined && this.strategyVersion !== expectedStrategyVersion) {
+      return false;
+    }
+
+    const hasValidStrategy =
+      decision.strategy === 'fixed' ||
+      decision.strategy === 'webster' ||
+      decision.strategy === 'predictive';
+
+    if (expectedStrategyVersion !== undefined || source === 'backend') {
+      // Strategy-aware HTTP and Stage 4 integration paths strictly require a matching strategy tag.
+      if (!hasValidStrategy || decision.strategy !== this.strategy) {
+        return false;
+      }
+    } else if (decision.strategy !== undefined) {
+      // Legacy 3-argument direct synthetic fixture helper tolerates omitted undefined strategy only.
+      if (!hasValidStrategy || decision.strategy !== this.strategy) {
+        return false;
+      }
+    }
+
     if (decision.intersectionId && decision.intersectionId !== this.id) {
+      return false;
+    }
+
+    const age = this.simulationSecond - dispatchSimSec;
+    if (!Number.isFinite(age) || age < 0 || age > 6) {
+      return false;
+    }
+
+    if (
+      (this.lastAcceptedBackendDispatchSimSec >= 0 && dispatchSimSec < this.lastAcceptedBackendDispatchSimSec) ||
+      (this.cachedBackendRecommendation !== null && dispatchSimSec < this.cachedBackendRecommendation.dispatchSimSec)
+    ) {
       return false;
     }
 
     const validation = validateOptimizationDecision({
       decision,
-      source: 'corridor',
+      source,
       intersectionId: this.id,
       currentPhase: this.intersection.currentPhase,
       phaseTimeElapsed: this.intersection.phaseTimeElapsed,
@@ -288,9 +418,14 @@ export class IntersectionController {
       this.recordSafetyRejection(
         decision,
         validation,
-        'Rejected external corridor optimization recommendation; retained safe local fallback.'
+        `Rejected ${source} optimization recommendation; retained safe local fallback.`
       );
       this.cachedBackendRecommendation = null;
+      this.activeOptimizerSource = 'local';
+      return false;
+    }
+
+    if (this.intersection.emergencyActive) {
       this.activeOptimizerSource = 'local';
       return false;
     }
@@ -299,20 +434,45 @@ export class IntersectionController {
       decision: {
         ...decision,
         intersectionId: this.id,
+        strategy: decision.strategy ?? this.strategy,
       },
       dispatchSimSec,
+      epoch: this.simulationEpoch,
+      strategyVersion: this.strategyVersion,
+      strategy: this.strategy,
     };
-    if (!this.intersection.emergencyActive && this.useBackendOptimizer) {
-      this.activeOptimizerSource = 'backend';
-    }
+    this.lastAcceptedBackendDispatchSimSec = dispatchSimSec;
+    this.activeOptimizerSource = 'backend';
     return true;
+  }
+
+  /**
+   * Accepts an externally dispatched backend recommendation (e.g., from a batched corridor request).
+   * Enforces simulation epoch, strategy version, freshness (0..6s), monotonic order, emergency autonomy, and safety gates.
+   */
+  public applyExternalBackendRecommendation(
+    decision: OptimizationDecision,
+    dispatchSimSec: number,
+    expectedEpoch: number,
+    expectedStrategyVersion?: number
+  ): boolean {
+    return this.acceptBackendRecommendation(
+      decision,
+      dispatchSimSec,
+      expectedEpoch,
+      expectedStrategyVersion,
+      'corridor'
+    );
   }
 
   /**
    * Clears cached external backend recommendation when a node misses a decision or backend fails.
    */
-  public clearExternalBackendRecommendation(expectedEpoch: number): void {
+  public clearExternalBackendRecommendation(expectedEpoch: number, expectedStrategyVersion?: number): void {
     if (this.simulationEpoch !== expectedEpoch) {
+      return;
+    }
+    if (expectedStrategyVersion !== undefined && this.strategyVersion !== expectedStrategyVersion) {
       return;
     }
     this.cachedBackendRecommendation = null;
@@ -450,19 +610,25 @@ export class IntersectionController {
     const current = this.intersection.currentPhase;
     this.intersection.phaseTimeElapsed += 1;
 
-    // Evaluate optimization recommendations: use fresh backend cache unless emergency or disabled
-    let optimization: OptimizationDecision;
-    const isCachedFresh =
-      this.cachedBackendRecommendation !== null &&
-      Math.abs(this.simulationSecond - this.cachedBackendRecommendation.dispatchSimSec) <= 6;
+    // Evaluate optimization recommendations: use valid fresh backend cache for active strategy unless emergency or disabled
+    let optimization: OptimizationDecision | null = null;
+    const cache = this.cachedBackendRecommendation;
+    const cacheAge = cache !== null ? this.simulationSecond - cache.dispatchSimSec : -1;
+    const isCachedFreshAndMatching =
+      cache !== null &&
+      cache.epoch === this.simulationEpoch &&
+      cache.strategyVersion === this.strategyVersion &&
+      cache.strategy === this.strategy &&
+      cacheAge >= 0 &&
+      cacheAge <= 6;
 
     if (
       this.useBackendOptimizer &&
-      isCachedFresh &&
-      this.cachedBackendRecommendation &&
-      !this.intersection.emergencyActive
+      !this.intersection.emergencyActive &&
+      isCachedFreshAndMatching &&
+      cache
     ) {
-      const candidate = this.cachedBackendRecommendation.decision;
+      const candidate = cache.decision;
       const cacheValidation = validateOptimizationDecision({
         decision: candidate,
         source: candidate.greenWave ? 'corridor' : 'backend',
@@ -484,28 +650,17 @@ export class IntersectionController {
         this.recordSafetyRejection(
           candidate,
           cacheValidation,
-          'Rejected stale/unsafe cached backend recommendation before application; reverting to local optimizer.'
+          'Rejected cached backend recommendation on live revalidation; reverting to local strategy evaluator.'
         );
         this.cachedBackendRecommendation = null;
-        optimization = runAdaptiveOptimization({
-          approaches: this.intersection.approaches,
-          currentPhase: current,
-          phaseElapsed: this.intersection.phaseTimeElapsed,
-          config: this.config,
-          emergencyDirection: this.intersection.emergencyDirection,
-        });
-        optimization.intersectionId = this.id;
-        this.activeOptimizerSource = 'local';
       }
-    } else {
-      optimization = runAdaptiveOptimization({
-        approaches: this.intersection.approaches,
-        currentPhase: current,
-        phaseElapsed: this.intersection.phaseTimeElapsed,
-        config: this.config,
-        emergencyDirection: this.intersection.emergencyDirection,
-      });
-      optimization.intersectionId = this.id;
+    } else if (cache !== null && !isCachedFreshAndMatching) {
+      // Cache expired or mismatched epoch/strategy -> expire cleanly
+      this.cachedBackendRecommendation = null;
+    }
+
+    if (!optimization) {
+      optimization = this.evaluateLocalStrategyDecision(current);
       this.activeOptimizerSource = 'local';
 
       const localValidation = validateOptimizationDecision({
@@ -692,16 +847,21 @@ export class IntersectionController {
   }
 
   /**
-   * Non-blocking async dispatch with epoch race protection and 2-sim-second throttling.
+   * Non-blocking async dispatch with epoch, strategyVersion, and monotonic requestToken protection
+   * plus 2-sim-second throttling.
    */
   private dispatchAsyncBackendOptimization(): void {
     if (!this.useBackendOptimizer) return;
     if (this.simulationSecond - this.lastBackendDispatchSimSec < 2) return;
-    if (this.isBackendCallPending || backendClient.hasRequestInFlight()) return;
+    if (this.activeBackendRequestToken !== null || backendClient.hasRequestInFlight()) return;
 
+    const requestToken = ++this.backendRequestSequence;
     const requestEpoch = this.simulationEpoch;
+    const requestStrategyVersion = this.strategyVersion;
+    const requestStrategy = this.strategy;
     const dispatchSimSec = this.simulationSecond;
     this.lastBackendDispatchSimSec = dispatchSimSec;
+    this.activeBackendRequestToken = requestToken;
 
     const approaches = this.intersection.approaches;
     const nsVehicles = approaches.north.vehicleCount + approaches.south.vehicleCount;
@@ -710,6 +870,11 @@ export class IntersectionController {
     const ewDensity = Math.round((approaches.east.trafficDensity + approaches.west.trafficDensity) / 2);
     const nsMaxWaitTime = Math.max(approaches.north.currentWaitTime, approaches.south.currentWaitTime);
     const ewMaxWaitTime = Math.max(approaches.east.currentWaitTime, approaches.west.currentWaitTime);
+
+    const slopes =
+      requestStrategy === 'predictive'
+        ? computeDirectionalQueueSlopes(this.predictionEngine.getRollingHistory())
+        : undefined;
 
     const req: BackendOptimizationRequest = {
       nsVehicles,
@@ -722,22 +887,42 @@ export class IntersectionController {
       minGreen: this.config.minGreenTime,
       maxGreen: this.config.maxGreenTime,
       starvationThreshold: this.config.starvationThreshold,
+      strategy: requestStrategy,
+      phaseElapsed: this.intersection.phaseTimeElapsed,
+      targetPhase: this.intersection.targetPhase,
+      simulationSecond: dispatchSimSec,
+      ...(requestStrategy === 'predictive'
+        ? {
+            forecast: this.predictionEngine.getLatestForecast(),
+            nsAxisSlopePerSec: slopes?.nsAxisSlopePerSec,
+            ewAxisSlopePerSec: slopes?.ewAxisSlopePerSec,
+          }
+        : {}),
     };
-
-    this.isBackendCallPending = true;
 
     backendClient
       .requestOptimization(req)
       .then((res) => {
-        if (this.simulationEpoch !== requestEpoch) {
+        if (
+          this.activeBackendRequestToken !== requestToken ||
+          this.simulationEpoch !== requestEpoch ||
+          this.strategyVersion !== requestStrategyVersion ||
+          this.strategy !== requestStrategy
+        ) {
           return;
         }
 
-        if (res) {
+        const hasMatchingValidStrategy =
+          res !== null &&
+          (res.strategy === 'fixed' || res.strategy === 'webster' || res.strategy === 'predictive') &&
+          res.strategy === requestStrategy;
+
+        if (res && hasMatchingValidStrategy) {
           const decision: OptimizationDecision = {
-            id: `opt-backend-${this.id}-${Date.now()}`,
+            id: `opt-backend-${this.id}-t${dispatchSimSec}-r${requestToken}`,
             intersectionId: this.id,
             timestamp: new Date().toLocaleTimeString(),
+            strategy: res.strategy,
             selectedPhase: res.selectedPhase,
             targetState: res.selectedPhase === 'NORTH_SOUTH' ? 'NORTH_SOUTH_GREEN' : 'EAST_WEST_GREEN',
             recommendedGreenDuration: res.recommendedGreenDuration,
@@ -766,49 +951,35 @@ export class IntersectionController {
                   : 'south'
                 : null,
             },
+            ...(res.predictiveContext ? { predictiveContext: res.predictiveContext } : {}),
           };
 
-          const validation = validateOptimizationDecision({
-            decision,
-            source: 'backend',
-            intersectionId: this.id,
-            currentPhase: this.intersection.currentPhase,
-            phaseTimeElapsed: this.intersection.phaseTimeElapsed,
-            config: this.config,
-            approaches: this.intersection.approaches,
-            emergencyActive: this.intersection.emergencyActive,
-            emergencyDirection: this.intersection.emergencyDirection,
-            checkedAtSimSec: this.simulationSecond,
-          });
-          this.lastSafetyValidation = validation;
-
-          if (!validation.valid) {
-            this.recordSafetyRejection(
-              decision,
-              validation,
-              'Rejected invalid backend optimization response prior to caching; kept safe local fallback.'
-            );
-            this.cachedBackendRecommendation = null;
-            this.activeOptimizerSource = 'local';
-            return;
-          }
-
-          this.cachedBackendRecommendation = {
+          this.acceptBackendRecommendation(
             decision,
             dispatchSimSec,
-          };
-          this.activeOptimizerSource = 'backend';
+            requestEpoch,
+            requestStrategyVersion,
+            'backend'
+          );
         } else {
+          this.cachedBackendRecommendation = null;
           this.activeOptimizerSource = 'local';
         }
       })
       .catch(() => {
-        if (this.simulationEpoch === requestEpoch) {
+        if (
+          this.activeBackendRequestToken === requestToken &&
+          this.simulationEpoch === requestEpoch &&
+          this.strategyVersion === requestStrategyVersion
+        ) {
+          this.cachedBackendRecommendation = null;
           this.activeOptimizerSource = 'local';
         }
       })
       .finally(() => {
-        this.isBackendCallPending = false;
+        if (this.activeBackendRequestToken === requestToken) {
+          this.activeBackendRequestToken = null;
+        }
       });
   }
 
@@ -1254,6 +1425,7 @@ export class IntersectionController {
       simulationEpoch: this.simulationEpoch,
       useBackendOptimizer: this.useBackendOptimizer,
       activeOptimizerSource: this.activeOptimizerSource,
+      optimizationStrategy: this.strategy,
       comparisonData: this.getComparisonMetrics(),
       optimizationHistory: [...this.optimizationHistory],
       activityLogs: [...this.activityLogs],
@@ -1286,10 +1458,12 @@ export class IntersectionController {
     };
     this.lastBackendDispatchSimSec = -10;
     this.cachedBackendRecommendation = null;
+    this.lastAcceptedBackendDispatchSimSec = -1;
+    this.activeBackendRequestToken = null;
     this.activeOptimizerSource = 'local';
 
-    if (!backendClient.hasRequestInFlight()) {
-      this.isBackendCallPending = false;
+    if (!this.externalBackendControl) {
+      backendClient.invalidateOptimizationRequest();
     }
 
     this.queues = { north: [], south: [], east: [], west: [] };

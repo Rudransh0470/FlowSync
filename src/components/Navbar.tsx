@@ -13,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useTraffic } from '../context/TrafficContext';
+import { STRATEGY_METADATA_BY_ID } from './corridor/StrategyStatusBadge';
 
 export const Navbar: React.FC = () => {
   const {
@@ -32,7 +33,10 @@ export const Navbar: React.FC = () => {
     clearEmergency,
     useBackendOptimizer,
     activeOptimizerSource,
+    globalStrategy,
   } = useTraffic();
+
+  const activeStrategyLabel = STRATEGY_METADATA_BY_ID[globalStrategy].label;
 
   const phaseColorMap = {
     NORTH_SOUTH_GREEN: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50',
@@ -71,7 +75,7 @@ export const Navbar: React.FC = () => {
                   FlowSync
                 </span>
                 <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                  Adaptive
+                  {activeStrategyLabel}
                 </span>
               </div>
               <p className="text-[10.5px] text-slate-400 hidden sm:block">
