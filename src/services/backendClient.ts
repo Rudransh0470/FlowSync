@@ -1,8 +1,27 @@
 import {
+  CongestionForecast,
+  CorridorForecastSummary,
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
   IntersectionOptimizationDecision,
+  TrafficTelemetrySample,
 } from '../types/traffic';
+
+export interface BackendPredictionRequest {
+  intersectionId: string;
+  simulationSecond: number;
+  currentQueue: number;
+  maxDensity: number;
+  averageWaitTime: number;
+  maxWaitTime: number;
+  history: TrafficTelemetrySample[];
+  upstreamArrivingSoon?: number;
+}
+
+export interface BackendCorridorPredictionRequest {
+  simulationSecond: number;
+  intersections: BackendPredictionRequest[];
+}
 
 export interface BackendHealthResponse {
   status: 'healthy' | 'degraded';
@@ -45,6 +64,8 @@ class BackendClient {
   // Separate in-flight locks prevent single-intersection and batched corridor dispatches from blocking one another
   private isRequestInFlight: boolean = false;
   private isCorridorRequestInFlight: boolean = false;
+  private isPredictionRequestInFlight: boolean = false;
+  private isCorridorPredictionInFlight: boolean = false;
 
   /**
    * Probes FastAPI health endpoint with a short timeout.
@@ -286,6 +307,124 @@ class BackendClient {
       return null;
     } finally {
       this.isCorridorRequestInFlight = false;
+    }
+  }
+
+  hasPredictionRequestInFlight(): boolean {
+    return this.isPredictionRequestInFlight;
+  }
+
+  hasCorridorPredictionInFlight(): boolean {
+    return this.isCorridorPredictionInFlight;
+  }
+
+  async requestPrediction(req: BackendPredictionRequest): Promise<CongestionForecast | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.isPredictionRequestInFlight) {
+      return null;
+    }
+    this.isPredictionRequestInFlight = true;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      const res = await fetch(`${this.baseUrl}/api/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+        return null;
+      }
+      const data = await res.json();
+      if (!data || !data.horizons || !data.horizons['30'] || !data.horizons['60'] || !data.horizons['120']) {
+        return null;
+      }
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...data,
+        source: 'backend',
+        horizons: {
+          30: data.horizons['30'],
+          60: data.horizons['60'],
+          120: data.horizons['120'],
+        },
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    } finally {
+      this.isPredictionRequestInFlight = false;
+    }
+  }
+
+  async requestCorridorPrediction(req: BackendCorridorPredictionRequest): Promise<CorridorForecastSummary | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.isCorridorPredictionInFlight) {
+      return null;
+    }
+    this.isCorridorPredictionInFlight = true;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 1500);
+      const res = await fetch(`${this.baseUrl}/api/corridor/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(req),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+        return null;
+      }
+      const data = await res.json();
+      if (!data || !data.nodeForecasts || typeof data.nodeForecasts !== 'object') {
+        return null;
+      }
+
+      const normalizedNodes: Record<string, CongestionForecast> = {};
+      for (const [nodeId, raw] of Object.entries<any>(data.nodeForecasts)) {
+        if (raw?.horizons?.['30'] && raw?.horizons?.['60'] && raw?.horizons?.['120']) {
+          normalizedNodes[nodeId] = {
+            ...raw,
+            source: 'backend',
+            horizons: {
+              30: raw.horizons['30'],
+              60: raw.horizons['60'],
+              120: raw.horizons['120'],
+            },
+          };
+        }
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...data,
+        source: 'backend',
+        nodeForecasts: normalizedNodes,
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    } finally {
+      this.isCorridorPredictionInFlight = false;
     }
   }
 }

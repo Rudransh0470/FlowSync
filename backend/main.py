@@ -9,10 +9,26 @@ try:
         VALID_SIGNAL_PHASES,
         enforce_safe_decision_bounds,
     )
+    from services.prediction_engine import (
+        PredictionRequestPayload,
+        CongestionForecastResponse,
+        CorridorPredictionRequestPayload,
+        CorridorForecastResponse,
+        compute_congestion_forecast,
+        compute_corridor_forecasts,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
         enforce_safe_decision_bounds,
+    )
+    from backend.services.prediction_engine import (
+        PredictionRequestPayload,
+        CongestionForecastResponse,
+        CorridorPredictionRequestPayload,
+        CorridorForecastResponse,
+        compute_congestion_forecast,
+        compute_corridor_forecasts,
     )
 
 app = FastAPI(
@@ -580,6 +596,23 @@ def optimize_corridor(req: CorridorOptimizationRequest):
         ),
         decisions=decisions,
     )
+
+
+@app.post("/api/predict", response_model=CongestionForecastResponse)
+def predict_intersection_congestion(req: PredictionRequestPayload):
+    """
+    Deterministic, explainable congestion prediction (30s, 60s, 120s horizons)
+    from rolling arrival/departure telemetry. Does not alter signal optimization.
+    """
+    return compute_congestion_forecast(req)
+
+
+@app.post("/api/corridor/predict", response_model=CorridorForecastResponse)
+def predict_corridor_congestion(req: CorridorPredictionRequestPayload):
+    """
+    Batched multi-intersection predictive congestion forecast endpoint.
+    """
+    return compute_corridor_forecasts(req)
 
 
 if __name__ == "__main__":

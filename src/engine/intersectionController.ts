@@ -1,6 +1,7 @@
 import {
   AIActivityLogEntry,
   ComparisonMetrics,
+  CongestionForecast,
   Direction,
   DirectionMetrics,
   DualComparisonState,
@@ -13,12 +14,14 @@ import {
   SignalState,
   SimulationConfig,
   TrafficFlowBreakdown,
+  TrafficTelemetrySample,
   Vehicle,
 } from '../types/traffic';
 import { backendClient, BackendOptimizationRequest } from '../services/backendClient';
 import { runAdaptiveOptimization } from './adaptiveOptimizer';
 import { DeterministicTrafficArrivals } from './arrivalGenerator';
 import { FixedTimeController, FixedTimePlan } from './fixedTimeController';
+import { PredictiveCongestionEngine } from './predictionEngine';
 import { getDirectionLights, verifySignalSafety } from './safetyStateMachine';
 import {
   createSafetyRejectionRecord,
@@ -45,6 +48,7 @@ export interface IntersectionStepOptions {
     direction: Direction,
     vehicle: InternalVehicleRecord
   ) => DepartureOutcome;
+  upstreamArrivingSoon?: number;
 }
 
 export interface IntersectionStepDepartures {
@@ -112,6 +116,10 @@ export class IntersectionController {
   public optimizationHistory: OptimizationDecision[] = [];
   public safetyRejections: SafetyRejectionRecord[] = [];
   public lastSafetyValidation: SafetyValidationResult | null = null;
+  private predictionEngine: PredictiveCongestionEngine;
+  private pendingTransferredArrivals: number = 0;
+  private lastPredictionDispatchSimSec: number = -10;
+  private isPredictionCallPending: boolean = false;
   private eventSequence: number = 0;
   public comparisonHistory: Array<{
     time: number;
@@ -146,6 +154,7 @@ export class IntersectionController {
     };
 
     this.arrivalGenerator = new DeterministicTrafficArrivals(this.arrivalSeed);
+    this.predictionEngine = new PredictiveCongestionEngine(this.id, 30);
     this.fixedController = new FixedTimeController({
       nsGreenDuration: options.fixedPlan?.nsGreenDuration ?? 38,
       ewGreenDuration: options.fixedPlan?.ewGreenDuration ?? 28,
@@ -321,6 +330,7 @@ export class IntersectionController {
     // 1. Process Identical Deterministic Vehicle Arrivals into independent queues
     const arrivals = this.arrivalGenerator.getArrivalsAtSecond(t, this.config.arrivalRateLevel);
     const directions: Direction[] = ['north', 'south', 'east', 'west'];
+    let retainedLocalArrivals = 0;
 
     directions.forEach((dir) => {
       const count = arrivals[dir];
@@ -350,6 +360,7 @@ export class IntersectionController {
         this.fixedQueues[dir].push({ ...record });
         this.trafficBreakdown.adaptive.localGenerated += 1;
         this.trafficBreakdown.fixed.localGenerated += 1;
+        retainedLocalArrivals += 1;
       }
     });
 
@@ -372,6 +383,43 @@ export class IntersectionController {
 
     // 7. Update Approach Metrics & Congestion
     this.updateApproachMetrics();
+
+    // 7.5 Update Rolling Predictive Congestion Engine (strictly decoupled from signal switching)
+    const adaptiveDeparturesCount =
+      adaptiveDepartures.north.length +
+      adaptiveDepartures.south.length +
+      adaptiveDepartures.east.length +
+      adaptiveDepartures.west.length;
+    const totalArrivalsThisSec = retainedLocalArrivals + this.pendingTransferredArrivals;
+    this.pendingTransferredArrivals = 0;
+
+    const approaches = this.intersection.approaches;
+    const sample: TrafficTelemetrySample = {
+      second: t,
+      arrivals: totalArrivalsThisSec,
+      departures: adaptiveDeparturesCount,
+      totalQueued: this.intersection.totalVehiclesQueued,
+      nsQueued: approaches.north.vehicleCount + approaches.south.vehicleCount,
+      ewQueued: approaches.east.vehicleCount + approaches.west.vehicleCount,
+      avgWaitTime: this.intersection.averageWaitTimeOverall,
+      maxWaitTime: Math.max(
+        approaches.north.currentWaitTime,
+        approaches.south.currentWaitTime,
+        approaches.east.currentWaitTime,
+        approaches.west.currentWaitTime
+      ),
+      maxDensity: Math.max(
+        approaches.north.trafficDensity,
+        approaches.south.trafficDensity,
+        approaches.east.trafficDensity,
+        approaches.west.trafficDensity
+      ),
+    };
+    this.predictionEngine.recordTelemetrySample(sample, options?.upstreamArrivingSoon ?? 0);
+
+    if (!this.externalBackendControl) {
+      this.dispatchAsyncPrediction(sample, options?.upstreamArrivingSoon ?? 0);
+    }
 
     // 8. Safety Invariant Assertion
     const safetyCheck = verifySignalSafety(getDirectionLights(this.intersection.currentPhase));
@@ -764,6 +812,55 @@ export class IntersectionController {
       });
   }
 
+  private dispatchAsyncPrediction(sample: TrafficTelemetrySample, upstreamArrivingSoon: number): void {
+    if (!this.useBackendOptimizer) return;
+    if (this.simulationSecond - this.lastPredictionDispatchSimSec < 4) return;
+    if (this.isPredictionCallPending || backendClient.hasPredictionRequestInFlight()) return;
+
+    const requestEpoch = this.simulationEpoch;
+    this.lastPredictionDispatchSimSec = this.simulationSecond;
+    this.isPredictionCallPending = true;
+
+    backendClient
+      .requestPrediction({
+        intersectionId: this.id,
+        simulationSecond: sample.second,
+        currentQueue: sample.totalQueued,
+        maxDensity: sample.maxDensity,
+        averageWaitTime: sample.avgWaitTime,
+        maxWaitTime: sample.maxWaitTime,
+        history: this.predictionEngine.getRollingHistory(),
+        upstreamArrivingSoon,
+      })
+      .then((res) => {
+        if (this.simulationEpoch !== requestEpoch || !res) return;
+        this.predictionEngine.applyBackendForecastIfFresher(res);
+      })
+      .catch(() => {
+        // Offline / failure silently keeps local deterministic forecast
+      })
+      .finally(() => {
+        this.isPredictionCallPending = false;
+      });
+  }
+
+  public getForecast(): CongestionForecast | null {
+    return this.predictionEngine.getLatestForecast();
+  }
+
+  public getTelemetryHistory(): TrafficTelemetrySample[] {
+    return this.predictionEngine.getRollingHistory();
+  }
+
+  public applyExternalBackendForecast(forecast: CongestionForecast, expectedEpoch: number): boolean {
+    if (this.simulationEpoch !== expectedEpoch) return false;
+    const latest = this.predictionEngine.getLatestForecast();
+    if (latest && forecast.generatedAtSimSec < latest.generatedAtSimSec) {
+      return false;
+    }
+    return this.predictionEngine.applyBackendForecastIfFresher(forecast);
+  }
+
   private stepFixedSignal(): void {
     this.fixedController.step(this.config);
   }
@@ -881,6 +978,9 @@ export class IntersectionController {
 
     if (acceptedCount > 0) {
       this.trafficBreakdown[mode].transferredIn += acceptedCount;
+      if (mode === 'adaptive') {
+        this.pendingTransferredArrivals += acceptedCount;
+      }
       this.updateApproachMetrics();
       const latestSnapshot = this.comparisonHistory[this.comparisonHistory.length - 1];
       if (latestSnapshot && latestSnapshot.time === this.simulationSecond) {
@@ -1160,6 +1260,7 @@ export class IntersectionController {
       trafficBreakdown: this.getTrafficBreakdown(),
       safetyRejections: [...this.safetyRejections],
       lastSafetyValidation: this.lastSafetyValidation,
+      forecast: this.predictionEngine.getLatestForecast(),
     };
   }
 
@@ -1169,6 +1270,10 @@ export class IntersectionController {
     this.eventSequence = 0;
     this.safetyRejections = [];
     this.lastSafetyValidation = null;
+    this.pendingTransferredArrivals = 0;
+    this.lastPredictionDispatchSimSec = -10;
+    this.isPredictionCallPending = false;
+    this.predictionEngine.reset();
     this.totalWaitTimeServed = 0;
     this.totalVehiclesServed = 0;
     this.peakQueue = 0;

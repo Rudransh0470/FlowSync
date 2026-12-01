@@ -1,5 +1,6 @@
 import {
   AIActivityLogEntry,
+  CongestionForecast,
   Direction,
   DualComparisonState,
   InternalVehicleRecord,
@@ -7,6 +8,7 @@ import {
   IntersectionData,
   OptimizationDecision,
   SimulationConfig,
+  TrafficTelemetrySample,
   Vehicle,
 } from '../types/traffic';
 import { IntersectionController } from './intersectionController';
@@ -89,6 +91,14 @@ export class TrafficSimulationEngine {
 
   public get safetyRejections() {
     return this.primaryController.getSafetyRejections();
+  }
+
+  public getForecast(): CongestionForecast | null {
+    return this.primaryController.getForecast();
+  }
+
+  public getTelemetryHistory(): TrafficTelemetrySample[] {
+    return this.primaryController.getTelemetryHistory();
   }
 
   public get comparisonHistory() {

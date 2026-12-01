@@ -194,6 +194,74 @@ export interface IntersectionControllerState {
   trafficBreakdown?: TrafficFlowBreakdown;
   safetyRejections?: SafetyRejectionRecord[];
   lastSafetyValidation?: SafetyValidationResult | null;
+  forecast?: CongestionForecast | null;
+}
+
+export type ForecastRiskLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+export type QueueTrend = 'GROWING' | 'STABLE' | 'DECREASING';
+
+export interface TrafficTelemetrySample {
+  second: number;
+  arrivals: number;
+  departures: number;
+  totalQueued: number;
+  nsQueued: number;
+  ewQueued: number;
+  avgWaitTime: number;
+  maxWaitTime: number;
+  maxDensity: number;
+}
+
+export interface PredictionFactor {
+  code: string;
+  label: string;
+  impact: 'increasing' | 'decreasing' | 'neutral';
+  detail: string;
+}
+
+export interface HorizonPrediction {
+  horizonSec: 30 | 60 | 120;
+  predictedQueue: number;
+  deltaFromCurrent: number;
+  predictedDensity: number;
+  riskLevel: ForecastRiskLevel;
+}
+
+export interface CongestionForecast {
+  intersectionId: string;
+  generatedAtSimSec: number;
+  source: 'local' | 'backend';
+  algorithm: string;
+  windowSamples: number;
+  currentQueue: number;
+  arrivalRatePerMin: number;
+  departureRatePerMin: number;
+  netFlowPerMin: number;
+  queueSlopePerMin: number;
+  averageWaitTime: number;
+  trend: QueueTrend;
+  riskLevel: ForecastRiskLevel;
+  confidence: number; // 0.25 to 0.95
+  horizons: {
+    30: HorizonPrediction;
+    60: HorizonPrediction;
+    120: HorizonPrediction;
+  };
+  factors: PredictionFactor[];
+  summary: string;
+}
+
+export interface CorridorForecastSummary {
+  simulationSecond: number;
+  source: 'local' | 'backend';
+  totalCurrentQueue: number;
+  predictedTotalQueue30s: number;
+  predictedTotalQueue60s: number;
+  predictedTotalQueue120s: number;
+  corridorRiskLevel: ForecastRiskLevel;
+  averageConfidence: number;
+  highestRiskIntersectionId: string | null;
+  nodeForecasts: Record<string, CongestionForecast>;
 }
 
 export interface CorridorTransitRecord {
@@ -266,6 +334,7 @@ export interface CorridorState {
   totalFixedInTransit: number;
   averageWaitTimeOverall: number;
   corridorDiagnostics?: AIActivityLogEntry[];
+  forecastSummary?: CorridorForecastSummary | null;
 }
 
 export interface CorridorNodeTelemetry {

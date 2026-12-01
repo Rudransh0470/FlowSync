@@ -4,6 +4,7 @@ import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalytics
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
 import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
+import { PredictiveForecastPanel } from '../components/analytics/PredictiveForecastPanel';
 import { IntersectionCanvas } from '../components/intersection/IntersectionCanvas';
 import { useTraffic } from '../context/TrafficContext';
 
@@ -139,6 +140,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />
+
+      {/* Deterministic Multi-Horizon Predictive Congestion Forecast */}
+      <PredictiveForecastPanel />
 
       {/* Optional Single-Intersection Reference Canvas Toggle */}
       <div className="p-4 rounded-2xl bg-white border border-[#EAECE6] shadow-sm space-y-3">

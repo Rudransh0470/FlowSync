@@ -1,7 +1,9 @@
 import {
   AIActivityLogEntry,
+  CongestionForecast,
   CongestionStatus,
   CorridorDemandPolicy,
+  CorridorForecastSummary,
   CorridorLinkState,
   CorridorLinkTelemetry,
   CorridorNodeTelemetry,
@@ -9,6 +11,7 @@ import {
   CorridorState,
   CorridorTransitRecord,
   Direction,
+  ForecastRiskLevel,
   GreenWaveConfig,
   InteriorDemandMode,
   InternalVehicleRecord,
@@ -16,8 +19,9 @@ import {
   OptimizationDecision,
   SimulationConfig,
 } from '../types/traffic';
-import { backendClient } from '../services/backendClient';
+import { backendClient, BackendPredictionRequest } from '../services/backendClient';
 import { DepartureOutcome, IntersectionController } from './intersectionController';
+import { maxRiskLevel } from './predictionEngine';
 
 export interface CorridorLinkConfig {
   id: string;
@@ -131,6 +135,8 @@ export class CorridorCoordinator {
   public activeOptimizerSource: 'local' | 'backend' = 'local';
   private isCorridorBackendCallPending: boolean = false;
   private lastCorridorDispatchSimSec: number = -10;
+  private isCorridorPredictionCallPending: boolean = false;
+  private lastCorridorPredictionSimSec: number = -10;
   private diagnosticSequence: number = 0;
   public corridorDiagnostics: AIActivityLogEntry[] = [];
 
@@ -444,12 +450,21 @@ export class CorridorCoordinator {
     // 1. Batched non-blocking corridor dispatch
     this.dispatchAsyncCorridorOptimization();
 
+    const approachingByDest = new Map<string, number>();
+    this.detectApproachingPlatoons().forEach((platoon) => {
+      approachingByDest.set(
+        platoon.toIntersectionId,
+        (approachingByDest.get(platoon.toIntersectionId) ?? 0) + platoon.platoonSize
+      );
+    });
+
     // 2. Step each intersection exactly once on the unified clock
     this.orderedNodeIds.forEach((nodeId) => {
       const controller = this.controllers.get(nodeId);
       if (!controller) return;
 
       controller.step({
+        upstreamArrivingSoon: approachingByDest.get(nodeId) ?? 0,
         onDepartureCandidate: (mode, direction, vehicle) => {
           return this.handleDepartureCandidate(controller.id, mode, direction, vehicle, t);
         },
@@ -459,7 +474,76 @@ export class CorridorCoordinator {
     // 3. Deliver vehicles whose transit duration has completed at tick `t`
     this.deliverMaturedTransitVehicles(t);
 
+    // 4. Batched non-blocking congestion prediction refresh (keeps local deterministic fallback when offline)
+    this.dispatchAsyncCorridorPrediction(approachingByDest);
+
     return this.getCorridorState();
+  }
+
+  private dispatchAsyncCorridorPrediction(approachingByDest: Map<string, number>): void {
+    if (!this.useBackendOptimizer) return;
+    if (this.corridorSecond - this.lastCorridorPredictionSimSec < 4) return;
+    if (this.isCorridorPredictionCallPending || backendClient.hasCorridorPredictionInFlight()) return;
+
+    const requestEpoch = this.corridorEpoch;
+    const dispatchSimSec = this.corridorSecond;
+    this.lastCorridorPredictionSimSec = dispatchSimSec;
+
+    const capturedNodeEpochs = new Map<string, number>();
+    const payloads: BackendPredictionRequest[] = [];
+
+    this.orderedNodeIds.forEach((id) => {
+      const ctrl = this.controllers.get(id);
+      if (!ctrl) return;
+      capturedNodeEpochs.set(id, ctrl.simulationEpoch);
+      const approaches = ctrl.intersection.approaches;
+      const maxDensity = Math.max(
+        approaches.north.trafficDensity,
+        approaches.south.trafficDensity,
+        approaches.east.trafficDensity,
+        approaches.west.trafficDensity
+      );
+      const maxWait = Math.max(
+        approaches.north.currentWaitTime,
+        approaches.south.currentWaitTime,
+        approaches.east.currentWaitTime,
+        approaches.west.currentWaitTime
+      );
+      payloads.push({
+        intersectionId: id,
+        simulationSecond: dispatchSimSec,
+        currentQueue: ctrl.intersection.totalVehiclesQueued,
+        maxDensity,
+        averageWaitTime: ctrl.intersection.averageWaitTimeOverall,
+        maxWaitTime: maxWait,
+        history: ctrl.getTelemetryHistory(),
+        upstreamArrivingSoon: approachingByDest.get(id) ?? 0,
+      });
+    });
+
+    this.isCorridorPredictionCallPending = true;
+
+    backendClient
+      .requestCorridorPrediction({
+        simulationSecond: dispatchSimSec,
+        intersections: payloads,
+      })
+      .then((res) => {
+        if (this.corridorEpoch !== requestEpoch || !res) return;
+        for (const [nodeId, nodeForecast] of Object.entries(res.nodeForecasts)) {
+          const ctrl = this.controllers.get(nodeId);
+          const nodeEpoch = capturedNodeEpochs.get(nodeId);
+          if (ctrl && nodeEpoch !== undefined) {
+            ctrl.applyExternalBackendForecast(nodeForecast, nodeEpoch);
+          }
+        }
+      })
+      .catch(() => {
+        // Offline / failure preserves local forecasts automatically
+      })
+      .finally(() => {
+        this.isCorridorPredictionCallPending = false;
+      });
   }
 
   /**
@@ -863,6 +947,8 @@ export class CorridorCoordinator {
     this.corridorEpoch += 1;
     this.corridorSecond = 0;
     this.lastCorridorDispatchSimSec = -10;
+    this.lastCorridorPredictionSimSec = -10;
+    this.isCorridorPredictionCallPending = false;
     this.diagnosticSequence = 0;
     this.activeOptimizerSource = 'local';
     this.activeCoordinatedNodes = [];
@@ -1041,6 +1127,54 @@ export class CorridorCoordinator {
       ? this.activeCoordinatedNodes.filter((id) => !this.controllers.get(id)?.intersection.emergencyActive)
       : [];
 
+    const nodeForecasts: Record<string, CongestionForecast> = {};
+    const riskLevels: ForecastRiskLevel[] = [];
+    const riskRank: Record<ForecastRiskLevel, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
+    let totalCurrentQueueForecast = 0;
+    let total30s = 0;
+    let total60s = 0;
+    let total120s = 0;
+    let confidenceSum = 0;
+    let highestRiskIntersectionId: string | null = null;
+    let bestRiskKey = -1;
+    let hasBackendForecast = false;
+
+    intersections.forEach((nodeState) => {
+      if (!nodeState.forecast) return;
+      const f = nodeState.forecast;
+      nodeForecasts[nodeState.id] = f;
+      riskLevels.push(f.riskLevel);
+      if (f.source === 'backend') hasBackendForecast = true;
+      totalCurrentQueueForecast += f.currentQueue;
+      total30s += f.horizons[30].predictedQueue;
+      total60s += f.horizons[60].predictedQueue;
+      total120s += f.horizons[120].predictedQueue;
+      confidenceSum += f.confidence;
+
+      const scoreKey = riskRank[f.riskLevel] * 1000 + f.horizons[60].predictedQueue;
+      if (scoreKey > bestRiskKey) {
+        bestRiskKey = scoreKey;
+        highestRiskIntersectionId = nodeState.id;
+      }
+    });
+
+    const forecastCount = Object.keys(nodeForecasts).length;
+    const forecastSummary: CorridorForecastSummary | null =
+      forecastCount > 0
+        ? {
+            simulationSecond: this.corridorSecond,
+            source: hasBackendForecast ? 'backend' : 'local',
+            totalCurrentQueue: totalCurrentQueueForecast,
+            predictedTotalQueue30s: total30s,
+            predictedTotalQueue60s: total60s,
+            predictedTotalQueue120s: total120s,
+            corridorRiskLevel: maxRiskLevel(riskLevels),
+            averageConfidence: Math.round((confidenceSum / forecastCount) * 100) / 100,
+            highestRiskIntersectionId,
+            nodeForecasts,
+          }
+        : null;
+
     return {
       corridorId: this.corridorId,
       simulationSecond: this.corridorSecond,
@@ -1066,6 +1200,7 @@ export class CorridorCoordinator {
       totalFixedInTransit: fixedVehiclesInTransit.length,
       averageWaitTimeOverall: totalVehiclesServed > 0 ? Math.round(weightedWaitSum / totalVehiclesServed) : 0,
       corridorDiagnostics: [...this.corridorDiagnostics],
+      forecastSummary,
     };
   }
 }

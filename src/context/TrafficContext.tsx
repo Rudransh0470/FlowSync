@@ -4,6 +4,7 @@ import { TrafficSimulationEngine } from '../engine/trafficEngine';
 import { backendClient } from '../services/backendClient';
 import {
   AIActivityLogEntry,
+  CongestionForecast,
   ControlMode,
   CorridorState,
   Direction,
@@ -29,6 +30,7 @@ export interface TrafficContextType {
   controlMode: ControlMode;
   useBackendOptimizer: boolean;
   activeOptimizerSource: 'local' | 'backend';
+  primaryForecast: CongestionForecast | null;
 
   // Multi-Intersection Corridor State (Phase 2)
   corridorState: CorridorState;
@@ -83,6 +85,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [controlMode, setControlModeState] = useState<ControlMode>('adaptive');
   const [useBackendOptimizer, setUseBackendOptimizerState] = useState<boolean>(() => engine.useBackendOptimizer);
   const [activeOptimizerSource, setActiveOptimizerSource] = useState<'local' | 'backend'>(() => engine.activeOptimizerSource);
+  const [primaryForecast, setPrimaryForecast] = useState<CongestionForecast | null>(() => engine.getForecast());
 
   // Corridor React state mirrors
   const [corridorState, setCorridorState] = useState<CorridorState>(() => corridor.getCorridorState());
@@ -108,6 +111,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOptimizationHistory([...engine.optimizationHistory]);
     setComparisonData(engine.getComparisonMetrics());
     setActiveOptimizerSource(engine.activeOptimizerSource);
+    setPrimaryForecast(engine.getForecast());
 
     const nextCorridor = corridor.getCorridorState();
     setCorridorState(nextCorridor);
@@ -327,6 +331,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         controlMode,
         useBackendOptimizer,
         activeOptimizerSource,
+        primaryForecast,
         corridorState,
         selectedCorridorNodeId,
         greenWaveActiveTicks,
