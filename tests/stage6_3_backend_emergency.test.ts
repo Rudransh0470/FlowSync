@@ -420,13 +420,75 @@ function testStage63OperatorDashboardRendering(): void {
   );
 }
 
+function testStrategyVersionAndToggleInvalidation(): void {
+  const coordinator = new CorridorCoordinator({
+    strategy: 'webster',
+    greenWaveEnabled: true,
+    enableCorridorEmergencyPreemption: true,
+    config: { arrivalRateLevel: 'light' },
+  });
+  coordinator.setUseBackendOptimizer(true);
+  for (let i = 0; i < 4; i++) coordinator.step();
+
+  const state0 = coordinator.getCorridorState();
+  const initialEpoch = state0.corridorEpoch;
+  const simSec0 = state0.simulationSecond;
+  const resBefore = makeValidBackendSyncResponse({
+    simulationEpoch: initialEpoch,
+    simulationSecond: simSec0,
+    strategyVersion: 0,
+    requestId: 'esync-before-strat-change',
+  });
+  assertEqual(
+    coordinator.applyValidatedBackendEmergencySyncResponse(
+      resBefore,
+      simSec0,
+      initialEpoch,
+      0,
+      'esync-before-strat-change'
+    ),
+    true,
+    'Baseline sync accepted at strategyVersion 0'
+  );
+
+  // Strategy change bumps strategyVersion and invalidates old responses cleanly
+  coordinator.setStrategy('predictive');
+  assertEqual(
+    coordinator.applyValidatedBackendEmergencySyncResponse(
+      makeValidBackendSyncResponse({
+        simulationEpoch: initialEpoch,
+        simulationSecond: simSec0,
+        strategyVersion: 0,
+        requestId: 'esync-stale-after-strat-change',
+      }),
+      simSec0,
+      initialEpoch,
+      0,
+      'esync-stale-after-strat-change'
+    ),
+    false,
+    'Rejects old strategyVersion after setStrategy()'
+  );
+
+  coordinator.setNodeStrategy('int-02', 'webster');
+  coordinator.setUseBackendOptimizer(false);
+  assertEqual(
+    coordinator.getBackendEmergencyStatusSnapshot().syncStatus,
+    'fallback_local',
+    'Turning backend optimizer off immediately switches emergency status to fallback_local'
+  );
+  coordinator.reset();
+  assertEqual(coordinator.getCorridorState().corridorEpoch, initialEpoch + 1, 'Reset increments corridorEpoch cleanly');
+}
+
 function main(): void {
   testEpochStrategyRequestIdAndDuplicateRejection();
   testOperatorRequestValidationSafetyAndTraversal();
   testMultipleEmergenciesPriorityParityOutageFallbackAndDeterministicReplay();
   testTsPythonRankingParityExpectation();
   testStage63OperatorDashboardRendering();
-  console.log('ALL 5 STAGE 6.3 BACKEND SYNC & OPERATOR TESTS PASSED');
+  testStrategyVersionAndToggleInvalidation();
+  console.log('ALL 6 STAGE 6.3 BACKEND SYNC & OPERATOR TESTS PASSED');
 }
 
 main();

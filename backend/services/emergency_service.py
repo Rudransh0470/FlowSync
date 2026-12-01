@@ -227,6 +227,7 @@ class BackendEmergencySyncService:
         self.last_request_id: str = "init"
         self.ordinal: int = 0
         self.seen_request_ids: List[str] = []
+        self.seen_operator_request_ids: List[str] = []
         self.active_by_vehicle: Dict[str, BackendTrackedEmergencyRecord] = {}
         self.history_vehicles: List[BackendTrackedEmergencyRecord] = []
         self.history_requests: List[BackendEmergencyPriorityAdvisory] = []
@@ -413,6 +414,13 @@ class BackendEmergencySyncService:
             batch_rejections.append(f"DUPLICATE_SYNC_REQUEST:{req.requestId}")
             return self.get_status_snapshot(request_id=req.requestId, batch_rejections=batch_rejections)
 
+        # Reject out-of-order sync simulationSecond within the same epoch without regressing state
+        if req.simulationSecond < self.last_sim_second:
+            reason = f"OUT_OF_ORDER_SYNC_SECOND:{req.simulationSecond}<{self.last_sim_second}"
+            self._record_rejection(reason)
+            batch_rejections.append(reason)
+            return self.get_status_snapshot(request_id=req.requestId, batch_rejections=batch_rejections)
+
         self.seen_request_ids.append(req.requestId)
         if len(self.seen_request_ids) > 100:
             self.seen_request_ids = self.seen_request_ids[-100:]
@@ -472,6 +480,9 @@ class BackendEmergencySyncService:
                     update={"trackingStatus": "cleared", "lastUpdateTimestampSec": req.simulationSecond}
                 )
                 self._push_vehicle_history(cleared_rec)
+        if len(valid_active_records) > 24:
+            sorted_keep = self._sort_tracked_vehicles(list(valid_active_records.values()))[:24]
+            valid_active_records = {item.vehicleId: item for item in sorted_keep}
         self.active_by_vehicle = valid_active_records
 
         node_map = {n.intersectionId: n for n in req.intersections}
@@ -588,6 +599,12 @@ class BackendEmergencySyncService:
     def handle_operator_request(
         self, op_req: OperatorEmergencyRequestPayload
     ) -> BackendEmergencyTelemetryResult:
+        if op_req.simulationEpoch < self.current_epoch:
+            return self._record_rejection(f"STALE_EPOCH:{op_req.simulationEpoch}<{self.current_epoch}")
+        self._handle_epoch_transition(op_req.simulationEpoch)
+        if op_req.requestId in self.seen_operator_request_ids:
+            return self._record_rejection(f"DUPLICATE_OPERATOR_REQUEST:{op_req.requestId}")
+
         env = EmergencyTelemetryEnvelope(
             schemaVersion=op_req.schemaVersion,
             simulationEpoch=op_req.simulationEpoch,
@@ -605,7 +622,12 @@ class BackendEmergencySyncService:
             trackingStatus="detected",
             sequenceNumber=1,
         )
-        return self.ingest_telemetry(env)
+        result = self.ingest_telemetry(env)
+        if result.accepted:
+            self.seen_operator_request_ids.append(op_req.requestId)
+            if len(self.seen_operator_request_ids) > 100:
+                self.seen_operator_request_ids = self.seen_operator_request_ids[-100:]
+        return result
 
     def get_status_snapshot(
         self,

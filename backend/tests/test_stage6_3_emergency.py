@@ -9,6 +9,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from main import app  # noqa: E402
+from services.emergency_service import BackendEmergencySyncService, EmergencySyncRequest  # noqa: E402
 
 
 def make_intersections(phase: str = "EAST_WEST_GREEN", ew_wait: int = 10):
@@ -359,6 +360,172 @@ class Stage63BackendEmergencyTests(unittest.TestCase):
         self.assertEqual(status_res.status_code, 200)
         self.assertEqual(status_res.json()["simulationEpoch"], 2)
         self.assertEqual(len(status_res.json()["activeVehicles"]), 1)
+
+        # Duplicate operator requestId rejected even for distinct vehicleId
+        op_dup_req = self.client.post(
+            "/api/emergency/operator",
+            json={
+                "schemaVersion": "1.0.0",
+                "simulationEpoch": 2,
+                "simulationSecond": 17,
+                "requestId": "op-1",
+                "vehicleId": "op-fire-duplicate-reqid",
+                "category": "fire_truck",
+                "intersectionId": "int-01",
+                "travelDirection": "south",
+                "intendedNextIntersectionId": "int-02",
+            },
+        )
+        self.assertEqual(op_dup_req.status_code, 200)
+        self.assertFalse(op_dup_req.json()["accepted"])
+        self.assertIn("DUPLICATE_OPERATOR_REQUEST", op_dup_req.json()["rejectionReason"])
+
+    def test_out_of_order_sync_simultaneous_intersections_and_bounded_memory(self) -> None:
+        # 1. Advance sync to simulationSecond=30 with two simultaneous emergencies at int-01 and int-03
+        res_t30 = self.client.post(
+            "/api/emergency/sync",
+            json={
+                "schemaVersion": "1.0.0",
+                "simulationEpoch": 3,
+                "simulationSecond": 30,
+                "strategyVersion": 1,
+                "requestId": "sync-e3-t30",
+                "telemetry": [
+                    {
+                        "schemaVersion": "1.0.0",
+                        "simulationEpoch": 3,
+                        "simulationSecond": 30,
+                        "vehicleId": "amb-int01",
+                        "category": "ambulance",
+                        "categorySource": "explicit",
+                        "currentIntersectionId": "int-01",
+                        "travelDirection": "south",
+                        "intendedNextIntersectionId": "int-02",
+                        "detectionTimestampSec": 28,
+                        "lastUpdateTimestampSec": 30,
+                        "estimatedArrivalSecond": None,
+                        "trackingStatus": "detected",
+                        "sequenceNumber": 1,
+                    },
+                    {
+                        "schemaVersion": "1.0.0",
+                        "simulationEpoch": 3,
+                        "simulationSecond": 30,
+                        "vehicleId": "fire-int03",
+                        "category": "fire_truck",
+                        "categorySource": "explicit",
+                        "currentIntersectionId": "int-03",
+                        "travelDirection": "west",
+                        "intendedNextIntersectionId": None,
+                        "detectionTimestampSec": 29,
+                        "lastUpdateTimestampSec": 30,
+                        "estimatedArrivalSecond": None,
+                        "trackingStatus": "detected",
+                        "sequenceNumber": 1,
+                    },
+                ],
+                "intersections": make_intersections(),
+            },
+        )
+        self.assertEqual(res_t30.status_code, 200)
+        body30 = res_t30.json()
+        self.assertIn("int-01", body30["advisoriesByIntersection"])
+        self.assertIn("int-03", body30["advisoriesByIntersection"])
+        self.assertEqual(body30["advisoriesByIntersection"]["int-01"]["vehicleId"], "amb-int01")
+        self.assertEqual(body30["advisoriesByIntersection"]["int-03"]["vehicleId"], "fire-int03")
+
+        # 2. Out-of-order sync (t=18 < last_sim_second=30) with new requestId must NOT regress state
+        res_ooo = self.client.post(
+            "/api/emergency/sync",
+            json={
+                "schemaVersion": "1.0.0",
+                "simulationEpoch": 3,
+                "simulationSecond": 18,
+                "strategyVersion": 1,
+                "requestId": "sync-e3-t18-delayed",
+                "telemetry": [],
+                "intersections": make_intersections(),
+            },
+        )
+        self.assertEqual(res_ooo.status_code, 200)
+        ooo_body = res_ooo.json()
+        self.assertEqual(ooo_body["simulationSecond"], 30)
+        self.assertEqual(len(ooo_body["activeVehicles"]), 2)
+        self.assertTrue(any("OUT_OF_ORDER_SYNC_SECOND" in r for r in ooo_body["rejectedReasons"]))
+
+        # 3. Simulated backend restart (fresh service instance reconstructs cleanly from next sync)
+        fresh = BackendEmergencySyncService()
+        reconstructed = fresh.evaluate_corridor_sync(
+            EmergencySyncRequest(
+                schemaVersion="1.0.0",
+                simulationEpoch=3,
+                simulationSecond=32,
+                strategyVersion=2,
+                requestId="sync-after-restart",
+                telemetry=[
+                    {
+                        "schemaVersion": "1.0.0",
+                        "simulationEpoch": 3,
+                        "simulationSecond": 32,
+                        "vehicleId": v["vehicleId"],
+                        "category": v["category"],
+                        "categorySource": v["categorySource"],
+                        "currentIntersectionId": v["currentIntersectionId"],
+                        "travelDirection": v["travelDirection"],
+                        "intendedNextIntersectionId": v["intendedNextIntersectionId"],
+                        "detectionTimestampSec": v["detectionTimestampSec"],
+                        "lastUpdateTimestampSec": 32,
+                        "estimatedArrivalSecond": v["estimatedArrivalSecond"],
+                        "trackingStatus": v["trackingStatus"],
+                        "sequenceNumber": v["sequenceNumber"] + 1,
+                    }
+                    for v in body30["activeVehicles"]
+                ],  # type: ignore[arg-type]
+                intersections=make_intersections(),  # type: ignore[arg-type]
+            )
+        )
+        self.assertEqual(reconstructed.simulationEpoch, 3)
+        self.assertEqual(reconstructed.simulationSecond, 32)
+        self.assertEqual(len(reconstructed.activeVehicles), 2)
+
+        # 4. Bounded memory soak check across >120 syncs and >40 distinct vehicles
+        for i in range(120):
+            sec = 40 + i
+            v_list = [
+                {
+                    "schemaVersion": "1.0.0",
+                    "simulationEpoch": 3,
+                    "simulationSecond": sec,
+                    "vehicleId": f"soak-veh-{(i + k) % 40}",
+                    "category": "ambulance" if k % 2 == 0 else "police",
+                    "categorySource": "explicit",
+                    "currentIntersectionId": "int-01",
+                    "travelDirection": "south",
+                    "intendedNextIntersectionId": "int-02",
+                    "detectionTimestampSec": sec - 1,
+                    "lastUpdateTimestampSec": sec,
+                    "estimatedArrivalSecond": None,
+                    "trackingStatus": "detected",
+                    "sequenceNumber": i + 1,
+                }
+                for k in range(30)
+            ]
+            fresh.evaluate_corridor_sync(
+                EmergencySyncRequest(
+                    schemaVersion="1.0.0",
+                    simulationEpoch=3,
+                    simulationSecond=sec,
+                    strategyVersion=2,
+                    requestId=f"soak-req-{i}",
+                    telemetry=v_list,  # type: ignore[arg-type]
+                    intersections=make_intersections(),  # type: ignore[arg-type]
+                )
+            )
+        self.assertLessEqual(len(fresh.active_by_vehicle), 24)
+        self.assertLessEqual(len(fresh.history_vehicles), 32)
+        self.assertLessEqual(len(fresh.history_requests), 32)
+        self.assertLessEqual(len(fresh.seen_request_ids), 100)
+        self.assertLessEqual(len(fresh.rejected_reasons), 20)
 
 
 if __name__ == "__main__":

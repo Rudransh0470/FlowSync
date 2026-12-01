@@ -1367,7 +1367,10 @@ export class CorridorCoordinator {
       .requestEmergencySync(syncReq)
       .then((res) => {
         if (
+          !this.useBackendOptimizer ||
+          !this.enableCorridorEmergencyPreemption ||
           this.corridorEpoch !== requestEpoch ||
+          this.corridorStrategyVersion !== requestStrategyVersion ||
           this.activeEmergencySyncToken !== token ||
           this.activeEmergencySyncRequestId !== requestId
         ) {
@@ -2186,7 +2189,11 @@ export class CorridorCoordinator {
       this.activeOptimizerSource = 'local';
       this.activeCorridorRequestToken = null;
       this.lastAcceptedCorridorDispatchSimSec = -1;
+      this.activeEmergencySyncToken = null;
+      this.activeEmergencySyncRequestId = null;
+      this.backendEmergencyStatus.syncStatus = 'fallback_local';
       backendClient.invalidateCorridorOptimizationRequest();
+      backendClient.invalidateEmergencyRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -2223,8 +2230,12 @@ export class CorridorCoordinator {
     this.activeCorridorRequestToken = null;
     this.lastAcceptedCorridorDispatchSimSec = -1;
     this.lastCorridorDispatchSimSec = -10;
+    this.activeEmergencySyncToken = null;
+    this.activeEmergencySyncRequestId = null;
+    this.lastEmergencySyncDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
     backendClient.invalidateCorridorOptimizationRequest();
+    backendClient.invalidateEmergencyRequests();
 
     this.orderedNodeIds.forEach((id) => {
       this.controllers.get(id)?.setStrategy(nextStrategy);
@@ -2250,7 +2261,11 @@ export class CorridorCoordinator {
     this.activeCorridorRequestToken = null;
     this.lastAcceptedCorridorDispatchSimSec = -1;
     this.lastCorridorDispatchSimSec = -10;
+    this.activeEmergencySyncToken = null;
+    this.activeEmergencySyncRequestId = null;
+    this.lastEmergencySyncDispatchSimSec = -10;
     backendClient.invalidateCorridorOptimizationRequest();
+    backendClient.invalidateEmergencyRequests();
     return true;
   }
 
