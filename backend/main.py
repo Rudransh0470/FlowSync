@@ -90,6 +90,16 @@ class CorridorNodeTelemetry(BaseModel):
         return v
 
 
+class GreenWaveConfigPayload(BaseModel):
+    progressionSpeedMps: float = Field(12.5, gt=0.0, le=50.0, description="Target arterial progression speed in m/s")
+    platoonDetectionWindowSec: int = Field(8, ge=1, le=60, description="Arrival window (seconds) for platoon detection")
+    minPlatoonSize: int = Field(2, ge=1, le=50, description="Minimum approaching vehicles to qualify as a platoon")
+    maxGreenWaveBonus: float = Field(24.0, ge=0.0, le=100.0, description="Maximum bounded progression score bonus")
+    spillbackDensityThreshold: int = Field(85, ge=20, le=100, description="Downstream density threshold triggering spillback suppression")
+    minDownstreamCapacityPct: int = Field(15, ge=0, le=80, description="Minimum remaining downstream capacity (%) required")
+    linkOffsetsSec: Dict[str, int] = Field(default_factory=dict, description="Optional link-specific travel-time offset overrides")
+
+
 class CorridorLinkTelemetry(BaseModel):
     fromId: str = Field(..., min_length=1, description="Source intersection ID")
     toId: str = Field(..., min_length=1, description="Destination intersection ID")
@@ -98,12 +108,16 @@ class CorridorLinkTelemetry(BaseModel):
     fixedInTransit: int = Field(..., ge=0, description="Vehicles currently in fixed-time transit buffer")
     travelTimeSec: int = Field(..., ge=1, description="Estimated link transit travel time in seconds")
     downstreamDensity: int = Field(..., ge=0, le=100, description="Downstream approach density (0-100%)")
-    arrivingSoonCount: int = Field(0, ge=0, description="Adaptive vehicles arriving within near window")
+    arrivingSoonCount: int = Field(0, ge=0, description="Adaptive vehicles arriving within detection window")
+    fixedArrivingSoonCount: int = Field(0, ge=0, description="Fixed-time vehicles arriving within detection window")
+    earliestArrivalOffsetSec: Optional[int] = Field(None, ge=0, description="ETA offset (sec) of leading adaptive platoon vehicle")
+    linkOffsetSec: Optional[int] = Field(None, ge=1, description="Configured link travel-time offset in seconds")
 
 
 class CorridorOptimizationRequest(BaseModel):
     simulationSecond: int = Field(..., ge=0, description="Shared corridor simulation clock second")
     greenWaveEnabled: bool = Field(False, description="Whether green-wave coordination is enabled")
+    greenWaveConfig: Optional[GreenWaveConfigPayload] = Field(None, description="Configurable green-wave parameters")
     corridorOrder: List[str] = Field(..., min_length=1, description="Ordered list of intersection IDs in corridor")
     links: List[CorridorLinkTelemetry] = Field(default_factory=list, description="Directed transit link states")
     intersections: List[CorridorNodeTelemetry] = Field(..., min_length=1, description="Per-intersection telemetry records")
@@ -128,14 +142,20 @@ class IntersectionOptimizationDecision(BaseModel):
     selectedPhase: Literal["NORTH_SOUTH", "EAST_WEST"]
     recommendedGreenDuration: int
     congestionStatus: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
+    greenWaveEligible: bool = False
     greenWaveApplied: bool
     spillbackThrottled: bool
+    targetArrivalOffsetSec: int = 0
+    appliedBonus: float = 0.0
+    approachingPlatoonSize: int = 0
+    suppressionReason: Optional[str] = None
     reason: str
     metrics: OptimizationMetrics
 
 
 class CorridorMetricsSummary(BaseModel):
     targetProgressionOffsetSec: int
+    nodeOffsetsSec: Dict[str, int] = Field(default_factory=dict)
     greenWaveActive: bool
     coordinatedNodes: List[str]
     bottleneckIntersectionId: Optional[str] = None
@@ -296,18 +316,62 @@ def optimize_traffic(req: OptimizationRequest):
     return evaluate_single_intersection_optimization(req)
 
 
+def compute_corridor_progression_offsets(
+    req: CorridorOptimizationRequest,
+    gw_cfg: GreenWaveConfigPayload
+) -> Dict[str, int]:
+    """
+    Computes cumulative arterial progression offsets (seconds) along corridorOrder
+    using actual configured link offsets / travel times rather than hardcoded constants.
+    """
+    offsets: Dict[str, int] = {}
+    if not req.corridorOrder:
+        return offsets
+
+    offsets[req.corridorOrder[0]] = 0
+    for idx in range(1, len(req.corridorOrder)):
+        prev_id = req.corridorOrder[idx - 1]
+        curr_id = req.corridorOrder[idx]
+        pair_key = f"{prev_id}->{curr_id}"
+
+        matching_link = next(
+            (lnk for lnk in req.links if lnk.fromId == prev_id and lnk.toId == curr_id),
+            None
+        )
+        if pair_key in gw_cfg.linkOffsetsSec and gw_cfg.linkOffsetsSec[pair_key] >= 1:
+            step_offset = gw_cfg.linkOffsetsSec[pair_key]
+        elif matching_link and matching_link.linkOffsetSec is not None:
+            step_offset = matching_link.linkOffsetSec
+        elif matching_link:
+            step_offset = matching_link.travelTimeSec
+        else:
+            step_offset = max(1, round(150.0 / gw_cfg.progressionSpeedMps))
+
+        offsets[curr_id] = offsets[prev_id] + step_offset
+
+    return offsets
+
+
 @app.post("/api/corridor/optimize", response_model=CorridorOptimizationResponse)
 def optimize_corridor(req: CorridorOptimizationRequest):
     """
     Batched multi-intersection corridor optimization endpoint.
-    Evaluates each requested intersection independently using the deterministic heuristic
-    while recording corridor-wide transit diagnostics. Recommendations never bypass frontend safety interlocks.
+    Enforces strict priority hierarchy:
+      Safety Interlocks > Emergency Preemption > Anti-Starvation > Spillback Protection > Green-Wave > Local Demand.
     """
+    gw_cfg = req.greenWaveConfig or GreenWaveConfigPayload()
+    node_offsets = compute_corridor_progression_offsets(req, gw_cfg)
+
     decisions: Dict[str, IntersectionOptimizationDecision] = {}
+    coordinated_nodes: List[str] = []
     bottleneck_id: Optional[str] = None
     max_bottleneck_load = -1
 
     for node in req.intersections:
+        min_green = node.minGreen
+        max_green = node.maxGreen if node.maxGreen >= min_green else min_green
+        starvation_threshold = node.starvationThreshold
+
         single_req = OptimizationRequest(
             nsVehicles=node.nsVehicles,
             ewVehicles=node.ewVehicles,
@@ -316,43 +380,155 @@ def optimize_corridor(req: CorridorOptimizationRequest):
             nsMaxWaitTime=node.nsMaxWaitTime,
             ewMaxWaitTime=node.ewMaxWaitTime,
             currentPhase=node.currentPhase,
-            minGreen=node.minGreen,
-            maxGreen=node.maxGreen,
-            starvationThreshold=node.starvationThreshold,
+            minGreen=min_green,
+            maxGreen=max_green,
+            starvationThreshold=starvation_threshold,
         )
 
-        node_result = evaluate_single_intersection_optimization(
+        # Independent local optimization baseline
+        base_result = evaluate_single_intersection_optimization(
             single_req,
             emergency_direction=node.emergencyDirection
         )
 
+        # Evaluate incoming platoon records targeting this intersection along the arterial
+        incoming_links = [lnk for lnk in req.links if lnk.toId == node.intersectionId]
+        approaching_platoon_size = sum(lnk.arrivingSoonCount for lnk in incoming_links)
+        max_incoming_link_density = max((lnk.downstreamDensity for lnk in incoming_links), default=node.nsDensity)
+        target_offset_sec = node_offsets.get(node.intersectionId, 0)
+
+        green_wave_eligible = False
+        green_wave_applied = False
+        spillback_throttled = False
+        applied_bonus = 0.0
+        suppression_reason: Optional[str] = None
+
+        selected_phase = base_result.selectedPhase
+        recommended_green = base_result.recommendedGreenDuration
+        reason = base_result.reason
+
+        if not req.greenWaveEnabled:
+            suppression_reason = "Green-wave synchronization disabled"
+        elif node.emergencyDirection is not None:
+            suppression_reason = f"Emergency preemption active on {node.emergencyDirection.upper()}"
+        elif node.ewMaxWaitTime >= starvation_threshold or node.nsMaxWaitTime >= starvation_threshold:
+            suppression_reason = "Anti-starvation threshold override active"
+        elif approaching_platoon_size < gw_cfg.minPlatoonSize:
+            suppression_reason = (
+                f"No qualifying platoon approaching ({approaching_platoon_size} < min {gw_cfg.minPlatoonSize})"
+            )
+        else:
+            effective_downstream_density = max(node.nsDensity, max_incoming_link_density)
+            remaining_capacity_pct = 100 - effective_downstream_density
+            if (
+                effective_downstream_density >= gw_cfg.spillbackDensityThreshold
+                or remaining_capacity_pct < gw_cfg.minDownstreamCapacityPct
+            ):
+                spillback_throttled = True
+                suppression_reason = (
+                    f"Spillback protection: downstream NS density {effective_downstream_density}% "
+                    f"(remaining capacity {remaining_capacity_pct}%)"
+                )
+                reason = f"{base_result.reason} [GREEN-WAVE SUPPRESSED: {suppression_reason}]"
+            else:
+                # Downstream intersection satisfies all eligibility & safety gates
+                green_wave_eligible = True
+                raw_bonus = round(approaching_platoon_size * 4.0)
+                applied_bonus = float(min(gw_cfg.maxGreenWaveBonus, raw_bonus))
+
+                ns_local = base_result.metrics.nsScore
+                ew_local = base_result.metrics.ewScore
+                ns_boosted = ns_local + applied_bonus
+                platoon_extension = min(8, approaching_platoon_size * 2)
+
+                if "EAST_WEST" in node.currentPhase:
+                    if ns_boosted > ew_local * 1.25:
+                        selected_phase = "NORTH_SOUTH"
+                        extra = round(node.nsVehicles * 2.0 + node.nsDensity * 0.2) + platoon_extension
+                        recommended_green = min(max_green, max(min_green, min_green + extra))
+                        green_wave_applied = True
+                        coordinated_nodes.append(node.intersectionId)
+                        reason = (
+                            f"GREEN-WAVE PROGRESSION (+{target_offset_sec}s offset): Platoon of "
+                            f"{approaching_platoon_size} vehicles arriving; +{applied_bonus:.0f} progression bonus "
+                            f"selected North-South ({ns_boosted:.0f} vs {ew_local:.0f} EW)."
+                        )
+                    else:
+                        suppression_reason = (
+                            f"Local East-West demand ({ew_local:.0f}) exceeded green-wave boosted North-South ({ns_boosted:.0f})"
+                        )
+                elif node.currentPhase == "ALL_RED" or "YELLOW" in node.currentPhase:
+                    if ns_boosted >= ew_local:
+                        selected_phase = "NORTH_SOUTH"
+                        extra = round(node.nsVehicles * 2.0 + node.nsDensity * 0.2) + platoon_extension
+                        recommended_green = min(max_green, max(min_green, min_green + extra))
+                        green_wave_applied = True
+                        coordinated_nodes.append(node.intersectionId)
+                        reason = (
+                            f"GREEN-WAVE CLEARANCE (+{target_offset_sec}s offset): Platoon of "
+                            f"{approaching_platoon_size} vehicles arriving; prioritized North-South post-clearance "
+                            f"(+{applied_bonus:.0f} bonus)."
+                        )
+                    else:
+                        suppression_reason = (
+                            f"Local East-West clearance demand ({ew_local:.0f}) exceeded boosted North-South ({ns_boosted:.0f})"
+                        )
+                else:
+                    # Currently NORTH_SOUTH_GREEN
+                    if ew_local <= ns_boosted * 1.25:
+                        selected_phase = "NORTH_SOUTH"
+                        extra = round(node.nsVehicles * 2.0 + node.nsDensity * 0.2) + platoon_extension
+                        recommended_green = min(max_green, max(min_green, min_green + extra))
+                        green_wave_applied = True
+                        coordinated_nodes.append(node.intersectionId)
+                        reason = (
+                            f"GREEN-WAVE HOLD (+{target_offset_sec}s offset): Platoon of "
+                            f"{approaching_platoon_size} vehicles arriving; held North-South green {recommended_green}s "
+                            f"(+{applied_bonus:.0f} bonus, bounded <= {max_green}s)."
+                        )
+                    else:
+                        suppression_reason = (
+                            f"Local East-West surge ({ew_local:.0f}) exceeded green-wave retention bonus (+{applied_bonus:.0f})"
+                        )
+
         decisions[node.intersectionId] = IntersectionOptimizationDecision(
             intersectionId=node.intersectionId,
-            selectedPhase=node_result.selectedPhase,
-            recommendedGreenDuration=node_result.recommendedGreenDuration,
-            congestionStatus=node_result.congestionStatus,
-            greenWaveApplied=False,
-            spillbackThrottled=False,
-            reason=node_result.reason,
-            metrics=node_result.metrics,
+            selectedPhase=selected_phase,
+            recommendedGreenDuration=recommended_green,
+            congestionStatus=base_result.congestionStatus,
+            greenWaveEligible=green_wave_eligible,
+            greenWaveApplied=green_wave_applied,
+            spillbackThrottled=spillback_throttled,
+            targetArrivalOffsetSec=target_offset_sec,
+            appliedBonus=applied_bonus,
+            approachingPlatoonSize=approaching_platoon_size,
+            suppressionReason=suppression_reason,
+            reason=reason,
+            metrics=base_result.metrics,
         )
 
         total_node_veh = node.nsVehicles + node.ewVehicles
-        if node_result.congestionStatus in ("HIGH", "CRITICAL") and total_node_veh > max_bottleneck_load:
+        if base_result.congestionStatus in ("HIGH", "CRITICAL") and total_node_veh > max_bottleneck_load:
             max_bottleneck_load = total_node_veh
             bottleneck_id = node.intersectionId
 
     total_adaptive_transit = sum(link.adaptiveInTransit for link in req.links)
     total_fixed_transit = sum(link.fixedInTransit for link in req.links)
-    offset_sec = req.links[0].travelTimeSec if req.links else 12
+    non_zero_offsets = [off for off in node_offsets.values() if off > 0]
+    lead_offset = non_zero_offsets[0] if non_zero_offsets else (req.links[0].travelTimeSec if req.links else 12)
 
     return CorridorOptimizationResponse(
         simulationSecond=req.simulationSecond,
-        algorithm="Deterministic Batched Multi-Intersection Heuristic (Independent Node Evaluation, No ML)",
+        algorithm=(
+            "Deterministic Corridor Green-Wave & Queue-Weighted Heuristic (No ML)"
+            if req.greenWaveEnabled
+            else "Deterministic Batched Multi-Intersection Heuristic (Independent Node Evaluation, No ML)"
+        ),
         corridorMetrics=CorridorMetricsSummary(
-            targetProgressionOffsetSec=offset_sec,
-            greenWaveActive=False,
-            coordinatedNodes=[],
+            targetProgressionOffsetSec=lead_offset,
+            nodeOffsetsSec=node_offsets,
+            greenWaveActive=req.greenWaveEnabled and len(coordinated_nodes) > 0,
+            coordinatedNodes=coordinated_nodes,
             bottleneckIntersectionId=bottleneck_id,
             totalInTransitAdaptive=total_adaptive_transit,
             totalInTransitFixed=total_fixed_transit,

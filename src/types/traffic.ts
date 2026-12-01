@@ -80,6 +80,15 @@ export interface OptimizationDecision {
     starvationDetected: boolean;
     starvingDirection: Direction | null;
   };
+  greenWave?: {
+    eligible: boolean;
+    applied: boolean;
+    spillbackThrottled: boolean;
+    targetArrivalOffsetSec: number;
+    appliedBonus: number;
+    approachingPlatoonSize: number;
+    suppressionReason?: string | null;
+  };
 }
 
 export interface AIActivityLogEntry {
@@ -198,6 +207,17 @@ export interface CorridorTransitRecord {
   mode: 'adaptive' | 'fixed';
 }
 
+export interface GreenWaveConfig {
+  enabled: boolean;
+  progressionSpeedMps: number;
+  platoonDetectionWindowSec: number;
+  minPlatoonSize: number;
+  maxGreenWaveBonus: number;
+  spillbackDensityThreshold: number;
+  minDownstreamCapacityPct: number;
+  linkOffsetsSec?: Record<string, number>;
+}
+
 export interface CorridorLinkState {
   id: string;
   fromIntersectionId: string;
@@ -212,7 +232,10 @@ export interface CorridorLinkState {
   vehiclesInTransit: number;
   fixedVehiclesInTransit: number;
   arrivingSoonCount: number;
+  fixedArrivingSoonCount?: number;
+  platoonDetected?: boolean;
   greenWaveOffsetSec: number;
+  cumulativeOffsetSec?: number;
   continuationRate: number;
 }
 
@@ -221,6 +244,8 @@ export interface CorridorState {
   simulationSecond: number;
   corridorEpoch?: number;
   greenWaveEnabled: boolean;
+  greenWaveConfig?: GreenWaveConfig;
+  progressionOffsetsSec?: Record<string, number>;
   activeOptimizerSource?: 'local' | 'backend';
   demandPolicy?: CorridorDemandPolicy;
   intersections: IntersectionControllerState[];
@@ -266,11 +291,15 @@ export interface CorridorLinkTelemetry {
   travelTimeSec: number;
   downstreamDensity: number;
   arrivingSoonCount: number;
+  fixedArrivingSoonCount?: number;
+  earliestArrivalOffsetSec?: number | null;
+  linkOffsetSec?: number;
 }
 
 export interface CorridorOptimizationRequest {
   simulationSecond: number;
   greenWaveEnabled: boolean;
+  greenWaveConfig?: Omit<GreenWaveConfig, 'enabled'>;
   corridorOrder: string[];
   links: CorridorLinkTelemetry[];
   intersections: CorridorNodeTelemetry[];
@@ -281,8 +310,13 @@ export interface IntersectionOptimizationDecision {
   selectedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
   recommendedGreenDuration: number;
   congestionStatus: CongestionStatus;
+  greenWaveEligible?: boolean;
   greenWaveApplied: boolean;
   spillbackThrottled: boolean;
+  targetArrivalOffsetSec?: number;
+  appliedBonus?: number;
+  approachingPlatoonSize?: number;
+  suppressionReason?: string | null;
   reason: string;
   metrics: {
     nsScore: number;
@@ -296,6 +330,7 @@ export interface CorridorOptimizationResponse {
   algorithm: string;
   corridorMetrics: {
     targetProgressionOffsetSec: number;
+    nodeOffsetsSec?: Record<string, number>;
     greenWaveActive: boolean;
     coordinatedNodes: string[];
     bottleneckIntersectionId: string | null;

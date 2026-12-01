@@ -9,6 +9,7 @@ import {
   CorridorState,
   CorridorTransitRecord,
   Direction,
+  GreenWaveConfig,
   InteriorDemandMode,
   InternalVehicleRecord,
   IntersectionControllerState,
@@ -40,6 +41,20 @@ export interface CorridorCoordinatorOptions {
   enableReverseLinks?: boolean;
   interiorDemandMode?: InteriorDemandMode;
   interiorCorridorScale?: number;
+  greenWaveEnabled?: boolean;
+  greenWaveConfig?: Partial<Omit<GreenWaveConfig, 'enabled'>>;
+}
+
+export interface DetectedPlatoon {
+  linkId: string;
+  fromIntersectionId: string;
+  toIntersectionId: string;
+  arrivalDirection: Direction;
+  platoonSize: number;
+  fixedPlatoonSize: number;
+  earliestArrivalOffsetSec: number | null;
+  latestArrivalOffsetSec: number | null;
+  hasEmergency: boolean;
 }
 
 interface InternalCorridorLink {
@@ -107,7 +122,9 @@ export class CorridorCoordinator {
   public readonly corridorId: string;
   public corridorSecond: number = 0;
   public corridorEpoch: number = 0;
-  public greenWaveEnabled: boolean = false; // Green-wave coordination remains disabled in Step 3
+  public greenWaveEnabled: boolean = false;
+  private greenWaveConfig: GreenWaveConfig;
+  private activeCoordinatedNodes: string[] = [];
 
   // Batched Backend Integration State
   public useBackendOptimizer: boolean = true;
@@ -133,6 +150,18 @@ export class CorridorCoordinator {
     const congestionSlowdownFactor = Math.max(0, options.congestionSlowdownFactor ?? 0.35);
     const continuationRate = Math.min(1, Math.max(0, options.continuationRate ?? 0.85));
     const enableReverseLinks = options.enableReverseLinks ?? true;
+
+    this.greenWaveEnabled = options.greenWaveEnabled ?? false;
+    this.greenWaveConfig = {
+      enabled: this.greenWaveEnabled,
+      progressionSpeedMps: Math.max(1, options.greenWaveConfig?.progressionSpeedMps ?? nominalSpeedMps),
+      platoonDetectionWindowSec: Math.max(1, options.greenWaveConfig?.platoonDetectionWindowSec ?? 8),
+      minPlatoonSize: Math.max(1, options.greenWaveConfig?.minPlatoonSize ?? 2),
+      maxGreenWaveBonus: Math.max(0, options.greenWaveConfig?.maxGreenWaveBonus ?? 24),
+      spillbackDensityThreshold: Math.min(100, Math.max(20, options.greenWaveConfig?.spillbackDensityThreshold ?? 85)),
+      minDownstreamCapacityPct: Math.min(80, Math.max(0, options.greenWaveConfig?.minDownstreamCapacityPct ?? 15)),
+      linkOffsetsSec: options.greenWaveConfig?.linkOffsetsSec ? { ...options.greenWaveConfig.linkOffsetsSec } : {},
+    };
 
     const demandMode: InteriorDemandMode = options.interiorDemandMode ?? 'full_local';
     const interiorScale = Math.min(
@@ -237,6 +266,133 @@ export class CorridorCoordinator {
 
   private makeRouteKey(intersectionId: string, direction: Direction): string {
     return `${intersectionId}:${direction}`;
+  }
+
+  /**
+   * Computes link progression offset in whole seconds using either explicit per-link
+   * overrides, progressionSpeedMps, or configured nominal link travel time.
+   */
+  public getLinkOffsetSec(linkConfig: CorridorLinkConfig): number {
+    const pairKey = `${linkConfig.fromIntersectionId}->${linkConfig.toIntersectionId}`;
+    const override = this.greenWaveConfig.linkOffsetsSec?.[pairKey];
+    if (override !== undefined && override >= 1) {
+      return Math.round(override);
+    }
+    return Math.max(1, Math.round(linkConfig.distanceMeters / this.greenWaveConfig.progressionSpeedMps));
+  }
+
+  /**
+   * Computes cumulative progression offsets (sec) along orderedNodeIds using
+   * configured link travel times (e.g. int-01: 0s, int-02: 12s, int-03: 24s).
+   */
+  public computeProgressionOffsetsSec(): Record<string, number> {
+    const offsets: Record<string, number> = {};
+    if (this.orderedNodeIds.length === 0) return offsets;
+
+    offsets[this.orderedNodeIds[0]] = 0;
+    for (let i = 1; i < this.orderedNodeIds.length; i++) {
+      const prevId = this.orderedNodeIds[i - 1];
+      const currId = this.orderedNodeIds[i];
+      const link = this.links.find(
+        (lnk) => lnk.config.fromIntersectionId === prevId && lnk.config.toIntersectionId === currId
+      );
+      const stepOffset = link
+        ? this.getLinkOffsetSec(link.config)
+        : Math.max(1, Math.round(150 / this.greenWaveConfig.progressionSpeedMps));
+      offsets[currId] = offsets[prevId] + stepOffset;
+    }
+
+    return offsets;
+  }
+
+  /**
+   * Deterministically detects approaching vehicle platoons in transit buffers
+   * within the configured detection window, keeping adaptive and fixed populations separate.
+   */
+  public detectApproachingPlatoons(windowSec?: number): DetectedPlatoon[] {
+    const effectiveWindow = Math.max(1, windowSec ?? this.greenWaveConfig.platoonDetectionWindowSec);
+    const t = this.corridorSecond;
+
+    return this.links.map((link) => {
+      const adaptiveWindow = link.adaptiveInTransit.filter(
+        (rec) => rec.expectedArrivalSecond > t && rec.expectedArrivalSecond <= t + effectiveWindow
+      );
+      const fixedWindow = link.fixedInTransit.filter(
+        (rec) => rec.expectedArrivalSecond > t && rec.expectedArrivalSecond <= t + effectiveWindow
+      );
+
+      let earliestOffset: number | null = null;
+      let latestOffset: number | null = null;
+      let hasEmergency = false;
+
+      adaptiveWindow.forEach((rec) => {
+        const eta = Math.max(1, rec.expectedArrivalSecond - t);
+        if (earliestOffset === null || eta < earliestOffset) earliestOffset = eta;
+        if (latestOffset === null || eta > latestOffset) latestOffset = eta;
+        if (rec.isEmergency) hasEmergency = true;
+      });
+
+      return {
+        linkId: link.config.id,
+        fromIntersectionId: link.config.fromIntersectionId,
+        toIntersectionId: link.config.toIntersectionId,
+        arrivalDirection: link.config.toArrivalDirection,
+        platoonSize: adaptiveWindow.length,
+        fixedPlatoonSize: fixedWindow.length,
+        earliestArrivalOffsetSec: earliestOffset,
+        latestArrivalOffsetSec: latestOffset,
+        hasEmergency,
+      };
+    });
+  }
+
+  public setGreenWaveEnabled(enabled: boolean): void {
+    this.greenWaveEnabled = enabled;
+    this.greenWaveConfig = { ...this.greenWaveConfig, enabled };
+    this.lastCorridorDispatchSimSec = -10;
+    if (!enabled) {
+      this.activeCoordinatedNodes = [];
+      this.orderedNodeIds.forEach((id) => {
+        const ctrl = this.controllers.get(id);
+        if (ctrl) ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
+      });
+    }
+  }
+
+  public updateGreenWaveConfig(patch: Partial<GreenWaveConfig>): void {
+    const nextEnabled = patch.enabled ?? this.greenWaveEnabled;
+    this.greenWaveEnabled = nextEnabled;
+    this.greenWaveConfig = {
+      ...this.greenWaveConfig,
+      ...patch,
+      enabled: nextEnabled,
+      progressionSpeedMps: Math.max(1, patch.progressionSpeedMps ?? this.greenWaveConfig.progressionSpeedMps),
+      platoonDetectionWindowSec: Math.max(
+        1,
+        Math.round(patch.platoonDetectionWindowSec ?? this.greenWaveConfig.platoonDetectionWindowSec)
+      ),
+      minPlatoonSize: Math.max(1, Math.round(patch.minPlatoonSize ?? this.greenWaveConfig.minPlatoonSize)),
+      maxGreenWaveBonus: Math.max(0, patch.maxGreenWaveBonus ?? this.greenWaveConfig.maxGreenWaveBonus),
+      spillbackDensityThreshold: Math.min(
+        100,
+        Math.max(20, Math.round(patch.spillbackDensityThreshold ?? this.greenWaveConfig.spillbackDensityThreshold))
+      ),
+      minDownstreamCapacityPct: Math.min(
+        80,
+        Math.max(0, Math.round(patch.minDownstreamCapacityPct ?? this.greenWaveConfig.minDownstreamCapacityPct))
+      ),
+      linkOffsetsSec: patch.linkOffsetsSec
+        ? { ...patch.linkOffsetsSec }
+        : { ...(this.greenWaveConfig.linkOffsetsSec ?? {}) },
+    };
+    this.lastCorridorDispatchSimSec = -10;
+  }
+
+  public getGreenWaveConfig(): GreenWaveConfig {
+    return {
+      ...this.greenWaveConfig,
+      linkOffsetsSec: { ...(this.greenWaveConfig.linkOffsetsSec ?? {}) },
+    };
   }
 
   /**
@@ -352,11 +508,16 @@ export class CorridorCoordinator {
       });
     });
 
+    const detectedPlatoons = this.detectApproachingPlatoons();
+    const platoonByLinkId = new Map<string, DetectedPlatoon>();
+    detectedPlatoons.forEach((p) => platoonByLinkId.set(p.linkId, p));
+
     const linkTelemetry: CorridorLinkTelemetry[] = this.links.map((link) => {
       const destCtrl = this.controllers.get(link.config.toIntersectionId);
       const downstreamDensity = destCtrl
         ? destCtrl.intersection.approaches[link.config.toArrivalDirection].trafficDensity
         : 0;
+      const platoon = platoonByLinkId.get(link.config.id);
 
       return {
         fromId: link.config.fromIntersectionId,
@@ -366,13 +527,25 @@ export class CorridorCoordinator {
         fixedInTransit: link.fixedInTransit.length,
         travelTimeSec: this.computeTravelTimeSec(link.config, 'adaptive'),
         downstreamDensity,
-        arrivingSoonCount: link.adaptiveInTransit.filter((rec) => rec.expectedArrivalSecond <= dispatchSimSec + 8).length,
+        arrivingSoonCount: platoon ? platoon.platoonSize : 0,
+        fixedArrivingSoonCount: platoon ? platoon.fixedPlatoonSize : 0,
+        earliestArrivalOffsetSec: platoon ? platoon.earliestArrivalOffsetSec : null,
+        linkOffsetSec: this.getLinkOffsetSec(link.config),
       };
     });
 
     const req: CorridorOptimizationRequest = {
       simulationSecond: dispatchSimSec,
       greenWaveEnabled: this.greenWaveEnabled,
+      greenWaveConfig: {
+        progressionSpeedMps: this.greenWaveConfig.progressionSpeedMps,
+        platoonDetectionWindowSec: this.greenWaveConfig.platoonDetectionWindowSec,
+        minPlatoonSize: this.greenWaveConfig.minPlatoonSize,
+        maxGreenWaveBonus: this.greenWaveConfig.maxGreenWaveBonus,
+        spillbackDensityThreshold: this.greenWaveConfig.spillbackDensityThreshold,
+        minDownstreamCapacityPct: this.greenWaveConfig.minDownstreamCapacityPct,
+        linkOffsetsSec: { ...(this.greenWaveConfig.linkOffsetsSec ?? {}) },
+      },
       corridorOrder: [...this.orderedNodeIds],
       links: linkTelemetry,
       intersections: nodeTelemetry,
@@ -408,11 +581,13 @@ export class CorridorCoordinator {
               ctrl.clearExternalBackendRecommendation(nodeEpoch);
             }
           });
+          this.activeCoordinatedNodes = [];
           this.activeOptimizerSource = 'local';
           return;
         }
 
         let appliedCount = 0;
+        const coordinatedSet: string[] = [];
 
         nodeTelemetry.forEach((telemetry) => {
           const id = telemetry.intersectionId;
@@ -427,6 +602,11 @@ export class CorridorCoordinator {
             (nodeDecision.selectedPhase === 'NORTH_SOUTH' || nodeDecision.selectedPhase === 'EAST_WEST') &&
             nodeDecision.recommendedGreenDuration > 0
           ) {
+            const gwApplied = Boolean(this.greenWaveEnabled && !ctrl.intersection.emergencyActive && nodeDecision.greenWaveApplied);
+            if (gwApplied) {
+              coordinatedSet.push(id);
+            }
+
             const decision: OptimizationDecision = {
               id: `opt-corridor-${id}-${Date.now()}`,
               intersectionId: id,
@@ -461,6 +641,15 @@ export class CorridorCoordinator {
                     : 'south'
                   : null,
               },
+              greenWave: {
+                eligible: Boolean(nodeDecision.greenWaveEligible),
+                applied: gwApplied,
+                spillbackThrottled: Boolean(nodeDecision.spillbackThrottled),
+                targetArrivalOffsetSec: nodeDecision.targetArrivalOffsetSec ?? 0,
+                appliedBonus: nodeDecision.appliedBonus ?? 0,
+                approachingPlatoonSize: nodeDecision.approachingPlatoonSize ?? 0,
+                suppressionReason: nodeDecision.suppressionReason ?? null,
+              },
             };
 
             if (ctrl.applyExternalBackendRecommendation(decision, dispatchSimSec, nodeEpoch)) {
@@ -486,6 +675,7 @@ export class CorridorCoordinator {
           }
         });
 
+        this.activeCoordinatedNodes = coordinatedSet;
         this.activeOptimizerSource = appliedCount > 0 ? 'backend' : 'local';
       })
       .catch(() => {
@@ -497,6 +687,7 @@ export class CorridorCoordinator {
               ctrl.clearExternalBackendRecommendation(nodeEpoch);
             }
           });
+          this.activeCoordinatedNodes = [];
           this.activeOptimizerSource = 'local';
         }
       })
@@ -672,6 +863,7 @@ export class CorridorCoordinator {
     this.corridorSecond = 0;
     this.lastCorridorDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
+    this.activeCoordinatedNodes = [];
     this.corridorDiagnostics = [];
 
     if (!backendClient.hasCorridorRequestInFlight()) {
@@ -731,6 +923,7 @@ export class CorridorCoordinator {
   }
 
   public triggerEmergency(intersectionId: string, direction: Direction): void {
+    this.activeCoordinatedNodes = this.activeCoordinatedNodes.filter((id) => id !== intersectionId);
     this.controllers.get(intersectionId)?.triggerEmergency(direction);
   }
 
@@ -795,6 +988,12 @@ export class CorridorCoordinator {
     const fixedVehiclesInTransit: CorridorTransitRecord[] = [];
     const linkStates: CorridorLinkState[] = [];
 
+    const detectedPlatoons = this.detectApproachingPlatoons();
+    const platoonByLinkId = new Map<string, DetectedPlatoon>();
+    detectedPlatoons.forEach((p) => platoonByLinkId.set(p.linkId, p));
+
+    const progressionOffsetsSec = this.computeProgressionOffsetsSec();
+
     this.links.forEach((link) => {
       const adaptiveClone = link.adaptiveInTransit.map((rec) => ({
         ...rec,
@@ -809,9 +1008,10 @@ export class CorridorCoordinator {
       fixedVehiclesInTransit.push(...fixedClone);
 
       const baseTravelTimeSec = this.getBaseTravelTimeSec(link.config);
-      const arrivingSoonCount = link.adaptiveInTransit.filter(
-        (rec) => rec.expectedArrivalSecond <= this.corridorSecond + 8
-      ).length;
+      const linkOffsetSec = this.getLinkOffsetSec(link.config);
+      const platoon = platoonByLinkId.get(link.config.id);
+      const arrivingSoonCount = platoon ? platoon.platoonSize : 0;
+      const fixedArrivingSoonCount = platoon ? platoon.fixedPlatoonSize : 0;
 
       linkStates.push({
         id: link.config.id,
@@ -827,16 +1027,25 @@ export class CorridorCoordinator {
         vehiclesInTransit: adaptiveClone.length,
         fixedVehiclesInTransit: fixedClone.length,
         arrivingSoonCount,
-        greenWaveOffsetSec: baseTravelTimeSec,
+        fixedArrivingSoonCount,
+        platoonDetected: arrivingSoonCount >= this.greenWaveConfig.minPlatoonSize,
+        greenWaveOffsetSec: linkOffsetSec,
+        cumulativeOffsetSec: progressionOffsetsSec[link.config.toIntersectionId] ?? linkOffsetSec,
         continuationRate: link.config.continuationRate,
       });
     });
+
+    const filteredCoordinatedNodes = this.greenWaveEnabled
+      ? this.activeCoordinatedNodes.filter((id) => !this.controllers.get(id)?.intersection.emergencyActive)
+      : [];
 
     return {
       corridorId: this.corridorId,
       simulationSecond: this.corridorSecond,
       corridorEpoch: this.corridorEpoch,
       greenWaveEnabled: this.greenWaveEnabled,
+      greenWaveConfig: this.getGreenWaveConfig(),
+      progressionOffsetsSec,
       activeOptimizerSource: this.activeOptimizerSource,
       demandPolicy: { ...this.demandPolicy },
       intersections,
@@ -845,7 +1054,7 @@ export class CorridorCoordinator {
       fixedVehiclesInTransit,
       perIntersectionQueueCounts,
       perIntersectionFixedQueueCounts,
-      coordinatedNodes: [],
+      coordinatedNodes: filteredCoordinatedNodes,
       bottleneckIntersectionId,
       overallCongestion: rankToCongestion[highestCongestionRank],
       totalVehiclesQueued,

@@ -192,6 +192,19 @@ class BackendClient {
       const sanitizedPayload: CorridorOptimizationRequest = {
         simulationSecond: Math.max(0, Math.round(req.simulationSecond)),
         greenWaveEnabled: Boolean(req.greenWaveEnabled),
+        ...(req.greenWaveConfig
+          ? {
+              greenWaveConfig: {
+                progressionSpeedMps: Math.max(1, req.greenWaveConfig.progressionSpeedMps),
+                platoonDetectionWindowSec: Math.max(1, Math.round(req.greenWaveConfig.platoonDetectionWindowSec)),
+                minPlatoonSize: Math.max(1, Math.round(req.greenWaveConfig.minPlatoonSize)),
+                maxGreenWaveBonus: Math.max(0, req.greenWaveConfig.maxGreenWaveBonus),
+                spillbackDensityThreshold: Math.max(20, Math.min(100, Math.round(req.greenWaveConfig.spillbackDensityThreshold))),
+                minDownstreamCapacityPct: Math.max(0, Math.min(80, Math.round(req.greenWaveConfig.minDownstreamCapacityPct))),
+                linkOffsetsSec: req.greenWaveConfig.linkOffsetsSec ? { ...req.greenWaveConfig.linkOffsetsSec } : {},
+              },
+            }
+          : {}),
         corridorOrder: [...req.corridorOrder],
         links: req.links.map((link) => ({
           ...link,
@@ -200,6 +213,7 @@ class BackendClient {
           travelTimeSec: Math.max(1, link.travelTimeSec),
           downstreamDensity: Math.max(0, Math.min(100, link.downstreamDensity)),
           arrivingSoonCount: Math.max(0, link.arrivingSoonCount),
+          fixedArrivingSoonCount: Math.max(0, link.fixedArrivingSoonCount ?? 0),
         })),
         intersections: req.intersections.map((node) => ({
           ...node,
@@ -254,6 +268,10 @@ class BackendClient {
         algorithm: typeof data.algorithm === 'string' ? data.algorithm : 'Deterministic Batched Heuristic',
         corridorMetrics: {
           targetProgressionOffsetSec: data.corridorMetrics?.targetProgressionOffsetSec ?? 12,
+          nodeOffsetsSec:
+            data.corridorMetrics?.nodeOffsetsSec && typeof data.corridorMetrics.nodeOffsetsSec === 'object'
+              ? { ...data.corridorMetrics.nodeOffsetsSec }
+              : undefined,
           greenWaveActive: Boolean(data.corridorMetrics?.greenWaveActive),
           coordinatedNodes: Array.isArray(data.corridorMetrics?.coordinatedNodes) ? data.corridorMetrics.coordinatedNodes : [],
           bottleneckIntersectionId: data.corridorMetrics?.bottleneckIntersectionId ?? null,
