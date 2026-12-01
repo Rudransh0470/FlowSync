@@ -10,6 +10,9 @@ import {
   CongestionForecast,
   CorridorAnomalySnapshot,
   CorridorForecastSummary,
+  HistoricalAnalyticsSnapshot,
+  HistoricalQueryFilter,
+  HistoricalRecordBatchRequest,
   CorridorOptimizationRequest,
   CorridorOptimizationResponse,
   Direction,
@@ -100,6 +103,8 @@ class BackendClient {
   private activeAdvancedPredAbort: AbortController | null = null;
   private activeAnomalyEvalToken: number | null = null;
   private activeAnomalyEvalAbort: AbortController | null = null;
+  private activeHistoryToken: number | null = null;
+  private activeHistoryAbort: AbortController | null = null;
   private isPredictionRequestInFlight: boolean = false;
   private isCorridorPredictionInFlight: boolean = false;
 
@@ -210,6 +215,19 @@ class BackendClient {
 
   hasAnomalyEvalInFlight(): boolean {
     return this.activeAnomalyEvalToken !== null;
+  }
+
+  invalidateHistoricalRequests(): void {
+    const prev = this.activeHistoryAbort;
+    this.activeHistoryToken = null;
+    this.activeHistoryAbort = null;
+    if (prev) {
+      prev.abort();
+    }
+  }
+
+  hasHistoricalSyncInFlight(): boolean {
+    return this.activeHistoryToken !== null;
   }
 
   /**
@@ -1035,6 +1053,139 @@ class BackendClient {
       );
     } catch {
       // Backend reset failure never affects local simulation
+    }
+  }
+
+  /**
+   * Stage 7.3 Historical Traffic Analysis API client.
+   * Token-guarded against epoch resets and concurrent submissions; strictly read-only analytics.
+   */
+  async recordHistoricalBatch(req: HistoricalRecordBatchRequest): Promise<{
+    acceptedRecords: number;
+    duplicateRejections: number;
+    staleRejections: number;
+    snapshot: HistoricalAnalyticsSnapshot;
+  } | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    if (this.activeHistoryToken !== null) {
+      return null;
+    }
+
+    const token = ++this.requestTokenCounter;
+    const controller = new AbortController();
+    this.activeHistoryToken = token;
+    this.activeHistoryAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/history/record`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(req),
+        },
+        1500,
+        controller
+      );
+
+      if (this.activeHistoryToken !== token) return null;
+      if (!res.ok) {
+        if (res.status >= 500) {
+          this.isAvailable = false;
+          this.lastChecked = Date.now();
+        }
+        return null;
+      }
+
+      const data = await res.json();
+      if (this.activeHistoryToken !== token) return null;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION ||
+        !data.snapshot ||
+        data.snapshot.simulationEpoch !== req.simulationEpoch ||
+        data.snapshot.simulationSecond > req.simulationSecond
+      ) {
+        return null;
+      }
+
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        acceptedRecords: Number(data.acceptedRecords ?? 0),
+        duplicateRejections: Number(data.duplicateRejections ?? 0),
+        staleRejections: Number(data.staleRejections ?? 0),
+        snapshot: {
+          ...(data.snapshot as HistoricalAnalyticsSnapshot),
+          source: 'backend',
+          syncStatus: 'synced',
+        },
+      };
+    } catch {
+      if (this.activeHistoryToken === token) {
+        this.isAvailable = false;
+        this.lastChecked = Date.now();
+      }
+      return null;
+    } finally {
+      if (this.activeHistoryToken === token) {
+        this.activeHistoryToken = null;
+        this.activeHistoryAbort = null;
+      }
+    }
+  }
+
+  async queryHistoricalAnalytics(
+    filter: HistoricalQueryFilter = {}
+  ): Promise<HistoricalAnalyticsSnapshot | null> {
+    if (!this.isAvailable && Date.now() - this.lastChecked < 5000) {
+      return null;
+    }
+    try {
+      const controller = new AbortController();
+      const res = await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/history/query`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(filter),
+        },
+        1500,
+        controller
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data || data.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) return null;
+      this.isAvailable = true;
+      this.lastChecked = Date.now();
+      return {
+        ...(data as HistoricalAnalyticsSnapshot),
+        source: 'backend',
+        syncStatus: 'synced',
+      };
+    } catch {
+      this.isAvailable = false;
+      this.lastChecked = Date.now();
+      return null;
+    }
+  }
+
+  async resetHistoricalBackend(simulationEpoch: number = 0): Promise<void> {
+    this.invalidateHistoricalRequests();
+    if (!this.isAvailable) return;
+    try {
+      const controller = new AbortController();
+      await this.fetchWithTimeoutOrAbort(
+        `${this.baseUrl}/api/history/reset?simulationEpoch=${Math.max(0, Math.round(simulationEpoch))}`,
+        { method: 'POST', headers: { Accept: 'application/json' } },
+        1000,
+        controller
+      );
+    } catch {
+      // Backend historical reset failure never affects local simulation
     }
   }
 }

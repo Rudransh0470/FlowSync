@@ -3,6 +3,7 @@ import { Eye, EyeOff, Pause, Play, Radio, RotateCcw, Server, StepForward } from 
 import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalyticsPanel';
 import { CorridorAnomalyPanel } from '../components/corridor/CorridorAnomalyPanel';
 import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
+import { CorridorHistoricalPanel } from '../components/corridor/CorridorHistoricalPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
 import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
 import { CorridorPredictionPanel } from '../components/corridor/CorridorPredictionPanel';
@@ -174,6 +175,9 @@ export const IntersectionMapPage: React.FC = () => {
 
       {/* Stage 7.2 Intelligent Traffic Anomaly Monitor */}
       <CorridorAnomalyPanel />
+
+      {/* Stage 7.3 Historical Traffic Analysis */}
+      <CorridorHistoricalPanel />
 
       {/* Separated Adaptive vs Fixed-Time Corridor Analytics */}
       <CorridorAnalyticsPanel />

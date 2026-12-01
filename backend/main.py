@@ -42,6 +42,16 @@ try:
         AnomalyEvaluationRequestModel,
         CorridorAnomalySnapshotModel,
     )
+    from services.history_service import (
+        DEFAULT_HISTORY_SERVICE,
+        HistoricalAnalyticsSnapshotModel,
+        HistoricalComparisonResponseModel,
+        HistoricalIngestionResponseModel,
+        HistoricalQueryRequestModel,
+        HistoricalRecordBatchRequestModel,
+        HistoricalTimeWindowSec,
+        HistoricalTrendsResponseModel,
+    )
 except ImportError:
     from backend.services.safety_validator import (
         VALID_SIGNAL_PHASES,
@@ -79,6 +89,16 @@ except ImportError:
         DEFAULT_ANOMALY_SERVICE,
         AnomalyEvaluationRequestModel,
         CorridorAnomalySnapshotModel,
+    )
+    from backend.services.history_service import (
+        DEFAULT_HISTORY_SERVICE,
+        HistoricalAnalyticsSnapshotModel,
+        HistoricalComparisonResponseModel,
+        HistoricalIngestionResponseModel,
+        HistoricalQueryRequestModel,
+        HistoricalRecordBatchRequestModel,
+        HistoricalTimeWindowSec,
+        HistoricalTrendsResponseModel,
     )
 
 app = FastAPI(
@@ -822,6 +842,109 @@ def reset_traffic_anomaly_state(simulationEpoch: int = 0):
     """
     DEFAULT_ANOMALY_SERVICE.reset(epoch=simulationEpoch)
     return DEFAULT_ANOMALY_SERVICE.get_status_snapshot()
+
+
+# Stage 7.3: Historical Traffic Analysis Endpoints (Strictly Read-Only Analytics)
+
+@app.post("/api/history/record", response_model=HistoricalIngestionResponseModel)
+def record_historical_traffic_batch(req: HistoricalRecordBatchRequestModel):
+    """
+    Records deterministic interval telemetry snapshots and events for the active simulation epoch.
+    Enforces strict schema validation, deduplication, monotonic timestamps, and bounded retention.
+    """
+    try:
+        return DEFAULT_HISTORY_SERVICE.ingest_batch(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/history/query", response_model=HistoricalAnalyticsSnapshotModel)
+def query_historical_traffic(req: HistoricalQueryRequestModel):
+    """
+    Queries historical records, trends, comparisons, peaks, strategy history, and timeline
+    filtered by simulation epoch, intersection, time window (60/300/900s), and second range.
+    """
+    return DEFAULT_HISTORY_SERVICE.query(req)
+
+
+@app.get("/api/history/summary", response_model=HistoricalAnalyticsSnapshotModel)
+def get_historical_traffic_summary(
+    simulationEpoch: Optional[int] = None,
+    intersectionId: Literal["all", "int-01", "int-02", "int-03"] = "all",
+    windowSec: int = 60,
+):
+    """
+    Returns deterministic Stage 7.3 historical summary and aggregated analytics snapshot.
+    """
+    if windowSec not in (60, 300, 900):
+        raise HTTPException(status_code=422, detail="windowSec must be 60, 300, or 900.")
+    return DEFAULT_HISTORY_SERVICE.query(
+        HistoricalQueryRequestModel(
+            simulationEpoch=simulationEpoch,
+            intersectionId=intersectionId,
+            windowSec=windowSec,  # type: ignore[arg-type]
+        )
+    )
+
+
+@app.get("/api/history/trends", response_model=HistoricalTrendsResponseModel)
+def get_historical_traffic_trends(
+    simulationEpoch: Optional[int] = None,
+    intersectionId: Literal["all", "int-01", "int-02", "int-03"] = "all",
+    windowSec: int = 60,
+):
+    """
+    Returns time-bucketed queue, wait, density, and throughput historical trends.
+    """
+    if windowSec not in (60, 300, 900):
+        raise HTTPException(status_code=422, detail="windowSec must be 60, 300, or 900.")
+    snap = DEFAULT_HISTORY_SERVICE.query(
+        HistoricalQueryRequestModel(
+            simulationEpoch=simulationEpoch,
+            intersectionId=intersectionId,
+            windowSec=windowSec,  # type: ignore[arg-type]
+        )
+    )
+    return HistoricalTrendsResponseModel(
+        simulationEpoch=snap.simulationEpoch,
+        intersectionId=intersectionId,
+        windowSec=windowSec,  # type: ignore[arg-type]
+        trends=snap.trends,
+    )
+
+
+@app.get("/api/history/comparison", response_model=HistoricalComparisonResponseModel)
+def get_historical_intersection_comparison(
+    simulationEpoch: Optional[int] = None,
+    windowSec: int = 60,
+):
+    """
+    Returns historical side-by-side comparison across INT-01, INT-02, INT-03 and strategies.
+    """
+    if windowSec not in (60, 300, 900):
+        raise HTTPException(status_code=422, detail="windowSec must be 60, 300, or 900.")
+    snap = DEFAULT_HISTORY_SERVICE.query(
+        HistoricalQueryRequestModel(
+            simulationEpoch=simulationEpoch,
+            windowSec=windowSec,  # type: ignore[arg-type]
+        )
+    )
+    return HistoricalComparisonResponseModel(
+        simulationEpoch=snap.simulationEpoch,
+        windowSec=windowSec,  # type: ignore[arg-type]
+        comparisons=snap.comparisons,
+        peakAnalysis=snap.peakAnalysis,
+        strategyHistory=snap.strategyHistory,
+    )
+
+
+@app.post("/api/history/reset", response_model=HistoricalAnalyticsSnapshotModel)
+def reset_historical_traffic_epoch(simulationEpoch: int = 0):
+    """
+    Safely resets or transitions historical telemetry state for a new simulation epoch.
+    """
+    DEFAULT_HISTORY_SERVICE.reset_epoch(simulation_epoch=simulationEpoch)
+    return DEFAULT_HISTORY_SERVICE.query(HistoricalQueryRequestModel(simulationEpoch=simulationEpoch))
 
 
 # Stage 6.3: Versioned Backend Emergency Telemetry, Priority Sync & Operator Validation Endpoints

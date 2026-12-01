@@ -10,6 +10,8 @@ import {
   Direction,
   DualComparisonState,
   GreenWaveConfig,
+  HistoricalAnalyticsSnapshot,
+  HistoricalQueryFilter,
   InteriorDemandMode,
   IntersectionData,
   OperatorEmergencyDispatchResult,
@@ -68,6 +70,7 @@ export interface TrafficContextType {
   clearCorridorEmergency: (intersectionId: string) => void;
   forceCorridorNodeTransition: (intersectionId: string, phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
   submitOperatorEmergencyRequest: (input: OperatorEmergencyRequestInput) => OperatorEmergencyDispatchResult;
+  queryHistoricalAnalytics: (filter?: HistoricalQueryFilter) => HistoricalAnalyticsSnapshot;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
@@ -338,6 +341,12 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return result;
   };
 
+  const queryHistoricalAnalytics = (
+    filter?: HistoricalQueryFilter
+  ): HistoricalAnalyticsSnapshot => {
+    return corridor.queryHistoricalAnalytics(filter);
+  };
+
   // Initial backend check and state sync + clean timer teardown
   useEffect(() => {
     checkBackendConnection();
@@ -395,6 +404,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         clearCorridorEmergency,
         forceCorridorNodeTransition,
         submitOperatorEmergencyRequest,
+        queryHistoricalAnalytics,
       }}
     >
       {children}

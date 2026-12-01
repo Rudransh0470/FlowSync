@@ -355,6 +355,7 @@ export interface CorridorState {
   forecastSummary?: CorridorForecastSummary | null;
   advancedPrediction?: AdvancedCorridorPredictionSnapshot | null;
   anomalySnapshot?: CorridorAnomalySnapshot | null;
+  historicalAnalytics?: HistoricalAnalyticsSnapshot | null;
   optimizationStrategy?: OptimizationStrategy;
   nodeStrategies?: Record<string, OptimizationStrategy>;
   communication?: CorridorCommunicationSnapshot | null;
@@ -1264,5 +1265,161 @@ export interface CorridorAnomalySnapshot {
   recentHistory: DetectedTrafficAnomaly[];
   corridorEvents: CorridorCorrelatedAnomaly[];
   rejectedReasons: string[];
+  lastError: string | null;
+}
+
+// Stage 7.3: Historical Traffic Analysis Contracts (Strictly Read-Only Analytics)
+
+export type HistoricalTimeWindowSec = 60 | 300 | 900;
+
+export type HistoricalTrendMetric = 'queue' | 'wait' | 'throughput' | 'density';
+
+export interface HistoricalRecord {
+  recordId: string;
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  wallTimestampMs: number;
+  intersectionId: string;
+  nsVehicles: number;
+  ewVehicles: number;
+  totalQueueLength: number;
+  averageWaitTimeSec: number;
+  trafficDensityPct: number;
+  vehicleThroughputInterval: number;
+  cumulativeVehiclesServed: number;
+  congestionLevel: CongestionStatus;
+  signalPhase: SignalState;
+  phaseTimeElapsed: number;
+  greenDurationScheduled: number;
+  emergencyEventCount: number;
+  spillbackEventCount: number;
+  anomalyCount: number;
+  optimizationStrategy: OptimizationStrategy;
+}
+
+export interface HistoricalTrendBucket {
+  bucketIndex: number;
+  windowSec: HistoricalTimeWindowSec;
+  windowStartSimSec: number;
+  windowEndSimSec: number;
+  label: string;
+  sampleCount: number;
+  avgQueueLength: number;
+  avgWaitTimeSec: number;
+  avgDensityPct: number;
+  totalThroughput: number;
+  congestionFrequencyPct: number;
+  peakQueueLength: number;
+  emergencyEvents: number;
+  spillbackEvents: number;
+  anomalyEvents: number;
+}
+
+export interface IntersectionHistoricalComparison {
+  intersectionId: string;
+  recordCount: number;
+  avgWaitTimeSec: number;
+  avgQueueLength: number;
+  totalThroughput: number;
+  congestionFrequencyPct: number;
+  emergencyEventCount: number;
+  spillbackEventCount: number;
+  anomalyEventCount: number;
+  maxDensityPct: number;
+}
+
+export interface PeakTrafficAnalysis {
+  highestCongestionWindow: string | null;
+  highestCongestionPct: number;
+  highestAvgQueueWindow: string | null;
+  highestAvgQueueLength: number;
+  highestWaitWindow: string | null;
+  highestAvgWaitSec: number;
+  peakTrafficIntersectionId: string | null;
+  unusualIncreaseWindows: string[];
+}
+
+export interface StrategyHistoricalComparison {
+  strategy: OptimizationStrategy;
+  recordCount: number;
+  distinctSimSeconds: number;
+  sufficientData: boolean;
+  avgQueueLength: number | null;
+  avgWaitTimeSec: number | null;
+  totalThroughput: number;
+  congestionFrequencyPct: number | null;
+}
+
+export interface HistoricalEventTimelineEntry {
+  eventId: string;
+  simulationEpoch: number;
+  simulationSecond: number;
+  intersectionId: string;
+  eventType: 'EMERGENCY' | 'SPILLBACK' | 'ANOMALY';
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  title: string;
+  detail: string;
+}
+
+export interface HistoricalSummaryReport {
+  simulationEpoch: number;
+  windowSec: HistoricalTimeWindowSec;
+  intersectionFilter: string;
+  totalRecordsCollected: number;
+  recordsPerIntersection: Record<string, number>;
+  totalVehiclesServed: number;
+  overallAvgWaitSec: number;
+  overallAvgQueueLength: number;
+  totalCongestionIncidents: number;
+  mostCongestedIntersectionId: string | null;
+  longestWaitWindowLabel: string | null;
+  highestThroughputIntersectionId: string | null;
+  congestionDirection: 'increasing' | 'decreasing' | 'stable' | 'insufficient_data';
+  comparableStrategiesCount: number;
+  strategyComparisonNote: string;
+  summarySentences: string[];
+}
+
+export interface HistoricalQueryFilter {
+  simulationEpoch?: number;
+  intersectionId?: 'all' | 'int-01' | 'int-02' | 'int-03';
+  windowSec?: HistoricalTimeWindowSec;
+  startSimSec?: number | null;
+  endSimSec?: number | null;
+}
+
+export interface HistoricalRecordBatchRequest {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  requestId: string;
+  records: HistoricalRecord[];
+  events?: HistoricalEventTimelineEntry[];
+}
+
+export type HistoricalSyncStatus = 'synced' | 'syncing' | 'offline' | 'fallback_local';
+
+export interface HistoricalAnalyticsSnapshot {
+  schemaVersion: typeof CORRIDOR_MESSAGE_SCHEMA_VERSION;
+  simulationEpoch: number;
+  simulationSecond: number;
+  authoritativeAuthority: 'analytics_read_only';
+  source: 'local' | 'backend';
+  syncStatus: HistoricalSyncStatus;
+  lastBackendSyncSimSec: number | null;
+  lastAcceptedRequestId: string | null;
+  staleRejections: number;
+  duplicateRejections: number;
+  retainedRecordsCount: number;
+  retainedEpochs: number[];
+  collectionIntervalSec: number;
+  filteredRecordsCount: number;
+  trends: HistoricalTrendBucket[];
+  comparisons: IntersectionHistoricalComparison[];
+  peakAnalysis: PeakTrafficAnalysis;
+  strategyHistory: StrategyHistoricalComparison[];
+  eventTimeline: HistoricalEventTimelineEntry[];
+  summary: HistoricalSummaryReport;
   lastError: string | null;
 }

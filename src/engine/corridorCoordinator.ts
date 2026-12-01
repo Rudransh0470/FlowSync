@@ -33,6 +33,10 @@ import {
   EmergencyTrackingConfig,
   ForecastRiskLevel,
   GreenWaveConfig,
+  HistoricalAnalyticsSnapshot,
+  HistoricalQueryFilter,
+  HistoricalRecordBatchRequest,
+  HistoricalSyncStatus,
   InteriorDemandMode,
   InternalVehicleRecord,
   IntersectionControllerState,
@@ -64,11 +68,9 @@ import {
 import { CorridorEmergencyTracker } from './emergencyTracker';
 import { CorridorPlatoonTracker } from './platoonTracker';
 import { CorridorSpillbackMonitor } from './spillbackProtection';
-import {
-  computeAdvancedCorridorPrediction,
-  maxSpillbackRisk,
-} from './corridorPrediction';
+import { computeAdvancedCorridorPrediction, maxSpillbackRisk } from './corridorPrediction';
 import { TrafficAnomalyManager } from './anomalyDetector';
+import { HistoricalTrafficService } from './historicalTrafficService';
 import { maxRiskLevel } from './predictionEngine';
 import { computeDirectionalQueueSlopes } from './predictiveOptimizer';
 
@@ -104,6 +106,7 @@ export interface CorridorCoordinatorOptions {
   emergencyTrackingConfig?: Partial<EmergencyTrackingConfig>;
   emergencyPreemptionConfig?: Partial<EmergencyPreemptionConfig>;
   enableCorridorEmergencyPreemption?: boolean;
+  historyCollectionIntervalSec?: number;
 }
 
 export interface DetectedPlatoon {
@@ -222,6 +225,19 @@ export class CorridorCoordinator {
   private lastAcceptedAnomalySimSec: number = -1;
   private acceptedAnomalyRequestIds: Set<string> = new Set();
   private latestAnomalySnapshot: CorridorAnomalySnapshot | null = null;
+  // Stage 7.3 Historical Traffic Analysis State (Strictly Read-Only Analytics)
+  private readonly historicalService: HistoricalTrafficService;
+  private historySyncSequence: number = 0;
+  private activeHistoryToken: number | null = null;
+  private activeHistoryRequestId: string | null = null;
+  private lastAcceptedHistorySimSec: number = -1;
+  private acceptedHistoryRequestIds: Set<string> = new Set();
+  private historicalSyncStatus: HistoricalSyncStatus = 'fallback_local';
+  private historicalLastBackendSyncSimSec: number | null = null;
+  private historicalLastAcceptedReqId: string | null = null;
+  private historicalStaleRejections: number = 0;
+  private historicalDupRejections: number = 0;
+  private historicalLastError: string | null = null;
   private backendEmergencyStatus: BackendEmergencyStatusSnapshot = {
     syncStatus: 'fallback_local',
     lastSyncSimSec: null,
@@ -389,6 +405,7 @@ export class CorridorCoordinator {
       });
     this.orderedNodeIds.forEach((id) => this.commSequenceByNode.set(id, 0));
     this.platoonTracker = new CorridorPlatoonTracker(options.platoonConfig);
+    this.historicalService = new HistoricalTrafficService(options.historyCollectionIntervalSec);
     this.emergencyTracker = new CorridorEmergencyTracker({
       intersectionIds: this.orderedNodeIds,
       routeEdges: this.links.map((l) => ({
@@ -637,6 +654,7 @@ export class CorridorCoordinator {
     const anomalyReq = this.buildAnomalyEvaluationRequest(advReq);
     this.updateLocalAnomalies(anomalyReq);
     this.dispatchAsyncAnomalyEvaluation(anomalyReq);
+    this.collectAndSyncHistoricalInterval(t);
     this.dispatchAsyncBackendEmergencySync();
 
     return this.getCorridorState();
@@ -2224,6 +2242,205 @@ export class CorridorCoordinator {
   }
 
   /**
+   * Stage 7.3 Historical Traffic Analysis interval collector and async backend sync.
+   * Tied strictly to simulation seconds (collectionIntervalSec), read-only, bounded, and epoch-isolated.
+   */
+  private collectAndSyncHistoricalInterval(simSec: number): void {
+    if (!this.historicalService.shouldCollectAtSecond(simSec)) return;
+
+    const spillSnap = this.spillbackMonitor.getSnapshot(this.enableSpillbackProtection);
+    const anomSnap = this.latestAnomalySnapshot;
+    const epSnap = this.emergencyPriorityManager.getSnapshot(simSec);
+    const nodes = this.orderedNodeIds
+      .map((id) => {
+        const ctrl = this.controllers.get(id);
+        if (!ctrl) return null;
+        const inter = ctrl.intersection;
+        const a = inter.approaches;
+        const maxDens = Math.max(
+          a.north.trafficDensity,
+          a.south.trafficDensity,
+          a.east.trafficDensity,
+          a.west.trafficDensity
+        );
+        const spillActive = spillSnap.linkEstimates.some(
+          (est) =>
+            est.originIntersectionId === id &&
+            (est.capacityStatus === 'SATURATED' || est.spillbackRisk === 'CRITICAL')
+        );
+        const epAxis = epSnap.activeTargetAxesByIntersection[id];
+        const emgActive = Boolean(inter.emergencyActive || (epAxis !== undefined && epAxis !== null));
+        const anomCnt = anomSnap
+          ? anomSnap.activeAnomalies.filter((an) => an.intersectionId === id).length
+          : 0;
+
+        return {
+          intersectionId: id,
+          nsVehicles: a.north.vehicleCount + a.south.vehicleCount,
+          ewVehicles: a.east.vehicleCount + a.west.vehicleCount,
+          totalQueueLength: inter.totalVehiclesQueued,
+          averageWaitTimeSec: inter.averageWaitTimeOverall,
+          trafficDensityPct: maxDens,
+          cumulativeVehiclesServed: inter.totalVehiclesServed,
+          congestionLevel: inter.overallCongestion,
+          signalPhase: inter.currentPhase,
+          phaseTimeElapsed: inter.phaseTimeElapsed,
+          greenDurationScheduled: inter.phaseTimeTotal,
+          emergencyActive: emgActive,
+          spillbackActive: spillActive || ctrl.isSpillbackHoldActive(),
+          anomalyCount: anomCnt,
+          strategy: ctrl.getStrategy(),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const { records, events } = this.historicalService.recordCorridorInterval({
+      epoch: this.corridorEpoch,
+      simulationSecond: simSec,
+      nodes,
+    });
+
+    if (!this.useBackendOptimizer || records.length === 0) {
+      this.historicalSyncStatus = 'fallback_local';
+      return;
+    }
+    if (this.activeHistoryToken !== null || backendClient.hasHistoricalSyncInFlight()) {
+      return;
+    }
+
+    const requestEpoch = this.corridorEpoch;
+    const token = ++this.historySyncSequence;
+    const requestId = `hrec-e${requestEpoch}-t${simSec}-s${token}`;
+    const batchReq: HistoricalRecordBatchRequest = {
+      schemaVersion: CORRIDOR_MESSAGE_SCHEMA_VERSION,
+      simulationEpoch: requestEpoch,
+      simulationSecond: simSec,
+      requestId,
+      records,
+      events,
+    };
+
+    this.activeHistoryToken = token;
+    this.activeHistoryRequestId = requestId;
+    this.historicalSyncStatus = 'syncing';
+
+    backendClient
+      .recordHistoricalBatch(batchReq)
+      .then((res) => {
+        if (
+          !this.useBackendOptimizer ||
+          this.corridorEpoch !== requestEpoch ||
+          this.activeHistoryToken !== token ||
+          this.activeHistoryRequestId !== requestId
+        ) {
+          return;
+        }
+        if (!res) {
+          this.historicalSyncStatus = backendClient.getAvailable() ? 'fallback_local' : 'offline';
+          this.historicalLastError = backendClient.getAvailable()
+            ? 'Backend historical sync returned no valid payload; local repository active'
+            : 'Backend unreachable; deterministic local historical repository active';
+          return;
+        }
+        this.applyValidatedBackendHistoryResponse(res.snapshot, simSec, requestEpoch, requestId);
+      })
+      .catch(() => {
+        if (this.corridorEpoch === requestEpoch && this.activeHistoryToken === token) {
+          this.historicalSyncStatus = 'offline';
+          this.historicalLastError = 'Backend historical sync error; local repository active';
+        }
+      })
+      .finally(() => {
+        if (this.activeHistoryToken === token) {
+          this.activeHistoryToken = null;
+          this.activeHistoryRequestId = null;
+        }
+      });
+  }
+
+  /**
+   * Validates incoming Stage 7.3 backend historical snapshots strictly against schemaVersion,
+   * simulationEpoch, duplicate requestId, and chronological ordering.
+   */
+  public applyValidatedBackendHistoryResponse(
+    snap: HistoricalAnalyticsSnapshot,
+    dispatchSimSec: number,
+    expectedEpoch: number = this.corridorEpoch,
+    expectedRequestId?: string
+  ): boolean {
+    if (!snap || typeof snap !== 'object') return false;
+    if (snap.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
+      this.historicalStaleRejections += 1;
+      return false;
+    }
+    if (snap.simulationEpoch !== this.corridorEpoch || snap.simulationEpoch !== expectedEpoch) {
+      this.historicalStaleRejections += 1;
+      return false;
+    }
+    if (expectedRequestId && snap.lastAcceptedRequestId && snap.lastAcceptedRequestId !== expectedRequestId) {
+      this.historicalStaleRejections += 1;
+      return false;
+    }
+    if (expectedRequestId && this.acceptedHistoryRequestIds.has(expectedRequestId)) {
+      this.historicalDupRejections += 1;
+      return false;
+    }
+    const age = this.corridorSecond - dispatchSimSec;
+    if (
+      !Number.isFinite(age) ||
+      age < 0 ||
+      age > 8 ||
+      snap.simulationSecond < this.lastAcceptedHistorySimSec ||
+      snap.simulationSecond > this.corridorSecond
+    ) {
+      this.historicalStaleRejections += 1;
+      return false;
+    }
+
+    if (expectedRequestId) {
+      this.acceptedHistoryRequestIds.add(expectedRequestId);
+      if (this.acceptedHistoryRequestIds.size > 100) {
+        const oldest = this.acceptedHistoryRequestIds.values().next().value;
+        if (oldest !== undefined) this.acceptedHistoryRequestIds.delete(oldest);
+      }
+      this.historicalLastAcceptedReqId = expectedRequestId;
+    }
+    this.lastAcceptedHistorySimSec = Math.max(this.lastAcceptedHistorySimSec, snap.simulationSecond);
+    this.historicalSyncStatus = 'synced';
+    this.historicalLastBackendSyncSimSec = snap.simulationSecond;
+    this.historicalLastError = null;
+    return true;
+  }
+
+  public queryHistoricalAnalytics(
+    filter: HistoricalQueryFilter = {}
+  ): HistoricalAnalyticsSnapshot {
+    const local = this.historicalService.query(filter);
+    return {
+      ...local,
+      source: this.historicalSyncStatus === 'synced' && this.useBackendOptimizer ? 'backend' : 'local',
+      syncStatus: this.useBackendOptimizer ? this.historicalSyncStatus : 'fallback_local',
+      lastBackendSyncSimSec: this.historicalLastBackendSyncSimSec,
+      lastAcceptedRequestId: this.historicalLastAcceptedReqId,
+      staleRejections: this.historicalStaleRejections,
+      duplicateRejections: this.historicalDupRejections,
+      lastError: this.historicalLastError,
+    };
+  }
+
+  public getHistoricalAnalyticsSnapshot(): HistoricalAnalyticsSnapshot {
+    return this.queryHistoricalAnalytics({
+      simulationEpoch: this.corridorEpoch,
+      intersectionId: 'all',
+      windowSec: 60,
+    });
+  }
+
+  public getHistoricalService(): HistoricalTrafficService {
+    return this.historicalService;
+  }
+
+  /**
    * Assembles one batched telemetry payload for all corridor intersections and dispatches
    * asynchronously to POST /api/corridor/optimize. Enforces throttling (>= 2s),
    * request token isolation, per-node epoch & strategyVersion checks, and 0..6s staleness bounds.
@@ -2705,6 +2922,15 @@ export class CorridorCoordinator {
     this.acceptedAnomalyRequestIds.clear();
     this.latestAnomalySnapshot = null;
     this.anomalyManager.reset(this.corridorEpoch);
+    this.activeHistoryToken = null;
+    this.activeHistoryRequestId = null;
+    this.lastAcceptedHistorySimSec = -1;
+    this.acceptedHistoryRequestIds.clear();
+    this.historicalSyncStatus = 'fallback_local';
+    this.historicalLastBackendSyncSimSec = null;
+    this.historicalLastAcceptedReqId = null;
+    this.historicalLastError = null;
+    this.historicalService.resetForEpoch(this.corridorEpoch);
     this.backendEmergencyStatus = {
       syncStatus: 'fallback_local',
       lastSyncSimSec: null,
@@ -2728,6 +2954,7 @@ export class CorridorCoordinator {
     void backendClient.resetEmergencyBackend(this.corridorEpoch);
     void backendClient.resetAdvancedPredictionBackend(this.corridorEpoch);
     void backendClient.resetAnomalyBackend(this.corridorEpoch);
+    void backendClient.resetHistoricalBackend(this.corridorEpoch);
 
     this.links.forEach((link) => {
       link.adaptiveInTransit = [];
@@ -2899,10 +3126,14 @@ export class CorridorCoordinator {
         this.latestAnomalySnapshot.syncStatus = 'fallback_local';
         this.latestAnomalySnapshot.source = 'local';
       }
+      this.activeHistoryToken = null;
+      this.activeHistoryRequestId = null;
+      this.historicalSyncStatus = 'fallback_local';
       backendClient.invalidateCorridorOptimizationRequest();
       backendClient.invalidateEmergencyRequests();
       backendClient.invalidateAdvancedPredictionRequests();
       backendClient.invalidateAnomalyRequests();
+      backendClient.invalidateHistoricalRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -3193,6 +3424,7 @@ export class CorridorCoordinator {
       forecastSummary,
       advancedPrediction: this.getAdvancedPredictionSnapshot(),
       anomalySnapshot: this.getAnomalySnapshot(),
+      historicalAnalytics: this.getHistoricalAnalyticsSnapshot(),
       optimizationStrategy: this.strategy,
       nodeStrategies: this.getCorridorStrategies(),
       communication: this.getCommunicationSnapshot(),
