@@ -246,16 +246,10 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBackendStatus('checking');
     const alive = await backendClient.checkHealth();
     setBackendStatus(alive ? 'connected' : 'offline');
-    if (!alive) {
-      if (engine.activeOptimizerSource === 'backend') {
-        engine.activeOptimizerSource = 'local';
-      }
-      corridor.activeOptimizerSource = 'local';
-      corridor.getIntersectionIds().forEach((id) => {
-        const ctrl = corridor.getController(id);
-        if (ctrl) ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
-      });
+    if (!alive && engine.activeOptimizerSource === 'backend') {
+      engine.activeOptimizerSource = 'local';
     }
+    corridor.syncBackendConnectivity(alive);
     syncStateFromEngines(false);
     return alive;
   };

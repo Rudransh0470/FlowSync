@@ -189,6 +189,12 @@ export function deterministicUnitHash(value: string): number {
 }
 
 /**
+ * Maximum retained per-link transit deduplication IDs once active buffer,
+ * platoon, and emergency protections are preserved (AUD-03 bounded memory).
+ */
+export const MAX_LINK_TRANSIT_DEDUP_IDS = 128;
+
+/**
  * Coordinates three independent IntersectionController instances along Main Street
  * (int-01 <-> int-02 <-> int-03) on a shared simulation clock with isolated
  * adaptive and fixed-time transit buffers, plus batched FastAPI optimization dispatch.
@@ -668,6 +674,9 @@ export class CorridorCoordinator {
 
     // 3.35 Stage 6.1 Informational Emergency Vehicle Detection & Tracking (strictly read-only)
     const emergencyTransitions = this.updateEmergencyTracking(t);
+
+    // 3.4 AUD-03 Bounded FIFO pruning for link transit deduplication sets (protects active transfers, platoons, emergencies)
+    this.pruneLinkTrackingSets(t);
 
     // 3.5 Publish informational intersection-to-intersection telemetry (strictly read-only to signal state)
     this.publishCorridorTelemetry(t, newlyDetectedPlatoons, emergencyTransitions);
@@ -2342,6 +2351,7 @@ export class CorridorCoordinator {
     }
 
     const requestEpoch = this.corridorEpoch;
+    const requestStrategyVersion = this.corridorStrategyVersion;
     const token = ++this.historySyncSequence;
     const requestId = `hrec-e${requestEpoch}-t${simSec}-s${token}`;
     const batchReq: HistoricalRecordBatchRequest = {
@@ -2363,6 +2373,7 @@ export class CorridorCoordinator {
         if (
           !this.useBackendOptimizer ||
           this.corridorEpoch !== requestEpoch ||
+          this.corridorStrategyVersion !== requestStrategyVersion ||
           this.activeHistoryToken !== token ||
           this.activeHistoryRequestId !== requestId
         ) {
@@ -2375,10 +2386,20 @@ export class CorridorCoordinator {
             : 'Backend unreachable; deterministic local historical repository active';
           return;
         }
-        this.applyValidatedBackendHistoryResponse(res.snapshot, simSec, requestEpoch, requestId);
+        this.applyValidatedBackendHistoryResponse(
+          res.snapshot,
+          simSec,
+          requestEpoch,
+          requestId,
+          requestStrategyVersion
+        );
       })
       .catch(() => {
-        if (this.corridorEpoch === requestEpoch && this.activeHistoryToken === token) {
+        if (
+          this.corridorEpoch === requestEpoch &&
+          this.corridorStrategyVersion === requestStrategyVersion &&
+          this.activeHistoryToken === token
+        ) {
           this.historicalSyncStatus = 'offline';
           this.historicalLastError = 'Backend historical sync error; local repository active';
         }
@@ -2393,13 +2414,14 @@ export class CorridorCoordinator {
 
   /**
    * Validates incoming Stage 7.3 backend historical snapshots strictly against schemaVersion,
-   * simulationEpoch, duplicate requestId, and chronological ordering.
+   * simulationEpoch, strategyVersion, duplicate requestId, and chronological ordering.
    */
   public applyValidatedBackendHistoryResponse(
     snap: HistoricalAnalyticsSnapshot,
     dispatchSimSec: number,
     expectedEpoch: number = this.corridorEpoch,
-    expectedRequestId?: string
+    expectedRequestId?: string,
+    expectedStrategyVersion: number = this.corridorStrategyVersion
   ): boolean {
     if (!snap || typeof snap !== 'object') return false;
     if (snap.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
@@ -2407,6 +2429,10 @@ export class CorridorCoordinator {
       return false;
     }
     if (snap.simulationEpoch !== this.corridorEpoch || snap.simulationEpoch !== expectedEpoch) {
+      this.historicalStaleRejections += 1;
+      return false;
+    }
+    if (expectedStrategyVersion !== this.corridorStrategyVersion) {
       this.historicalStaleRejections += 1;
       return false;
     }
@@ -2646,6 +2672,7 @@ export class CorridorCoordinator {
 
     if (this.useBackendOptimizer && !backendClient.hasPerformanceSyncInFlight()) {
       const requestEpoch = this.corridorEpoch;
+      const requestStrategyVersion = this.corridorStrategyVersion;
       const reqId = `perf-e${requestEpoch}-t${this.corridorSecond}-s${++this.perfSequence}`;
       const token = this.perfSequence;
       const dispatchSimSec = this.corridorSecond;
@@ -2665,6 +2692,7 @@ export class CorridorCoordinator {
           if (
             !this.useBackendOptimizer ||
             this.corridorEpoch !== requestEpoch ||
+            this.corridorStrategyVersion !== requestStrategyVersion ||
             this.activePerfToken !== token ||
             this.activePerfRequestId !== reqId
           ) {
@@ -2677,10 +2705,20 @@ export class CorridorCoordinator {
               : 'Backend unreachable; deterministic local analytics active';
             return;
           }
-          this.applyValidatedBackendPerformanceResponse(snap, dispatchSimSec, requestEpoch, reqId);
+          this.applyValidatedBackendPerformanceResponse(
+            snap,
+            dispatchSimSec,
+            requestEpoch,
+            reqId,
+            requestStrategyVersion
+          );
         })
         .catch(() => {
-          if (this.corridorEpoch === requestEpoch && this.activePerfToken === token) {
+          if (
+            this.corridorEpoch === requestEpoch &&
+            this.corridorStrategyVersion === requestStrategyVersion &&
+            this.activePerfToken === token
+          ) {
             this.perfSyncStatus = 'offline';
             this.perfLastError = 'Backend performance sync error; local analytics active';
           }
@@ -2700,7 +2738,8 @@ export class CorridorCoordinator {
     snap: PerformanceAnalyticsSnapshot,
     dispatchSimSec: number,
     expectedEpoch: number = this.corridorEpoch,
-    expectedRequestId?: string
+    expectedRequestId?: string,
+    expectedStrategyVersion: number = this.corridorStrategyVersion
   ): boolean {
     if (!snap || typeof snap !== 'object') return false;
     if (snap.schemaVersion !== CORRIDOR_MESSAGE_SCHEMA_VERSION) {
@@ -2708,6 +2747,10 @@ export class CorridorCoordinator {
       return false;
     }
     if (snap.simulationEpoch !== this.corridorEpoch || snap.simulationEpoch !== expectedEpoch) {
+      this.perfStaleRejections += 1;
+      return false;
+    }
+    if (expectedStrategyVersion !== this.corridorStrategyVersion) {
       this.perfStaleRejections += 1;
       return false;
     }
@@ -3198,6 +3241,102 @@ export class CorridorCoordinator {
     }
   }
 
+  private pruneLinkIdSet(
+    idSet: Set<string>,
+    protectedIds: Set<string>,
+    maxSize: number
+  ): void {
+    if (idSet.size <= maxSize) return;
+    for (const id of idSet) {
+      if (idSet.size <= maxSize) break;
+      if (!protectedIds.has(id)) {
+        idSet.delete(id);
+      }
+    }
+  }
+
+  /**
+   * AUD-03: Deterministically prunes delivered/recorded vehicle ID sets once they exceed
+   * MAX_LINK_TRANSIT_DEDUP_IDS while preserving IDs still in transit buffers, active platoons,
+   * or live emergency tracking/destination queues.
+   */
+  private pruneLinkTrackingSets(currentSecond: number): void {
+    const needsPrune = this.links.some(
+      (l) =>
+        l.recordedAdaptiveIds.size > MAX_LINK_TRANSIT_DEDUP_IDS ||
+        l.deliveredAdaptiveIds.size > MAX_LINK_TRANSIT_DEDUP_IDS ||
+        l.recordedFixedIds.size > MAX_LINK_TRANSIT_DEDUP_IDS ||
+        l.deliveredFixedIds.size > MAX_LINK_TRANSIT_DEDUP_IDS
+    );
+    if (!needsPrune) return;
+
+    const activePlatoonIds = new Set<string>();
+    this.platoonTracker.getSnapshot(currentSecond).activePlatoons.forEach((p) => {
+      p.vehicleIds.forEach((vid) => activePlatoonIds.add(vid));
+    });
+
+    const activeEmergencyIds = new Set<string>();
+    this.emergencyTracker.getSnapshot(currentSecond).activeVehicles.forEach((ev) => {
+      activeEmergencyIds.add(ev.vehicleId);
+    });
+
+    this.links.forEach((link) => {
+      const destCtrl = this.controllers.get(link.config.toIntersectionId);
+
+      if (
+        link.recordedAdaptiveIds.size > MAX_LINK_TRANSIT_DEDUP_IDS ||
+        link.deliveredAdaptiveIds.size > MAX_LINK_TRANSIT_DEDUP_IDS
+      ) {
+        const protectedAdaptive = new Set<string>();
+        link.adaptiveInTransit.forEach((r) => protectedAdaptive.add(r.vehicleId));
+        activePlatoonIds.forEach((vid) => protectedAdaptive.add(vid));
+        activeEmergencyIds.forEach((vid) => protectedAdaptive.add(vid));
+        if (destCtrl) {
+          destCtrl.getQueueSnapshot(link.config.toArrivalDirection, 'adaptive').forEach((rec) => {
+            if (rec.type === 'emergency') protectedAdaptive.add(rec.id);
+          });
+        }
+        this.pruneLinkIdSet(link.recordedAdaptiveIds, protectedAdaptive, MAX_LINK_TRANSIT_DEDUP_IDS);
+        this.pruneLinkIdSet(link.deliveredAdaptiveIds, protectedAdaptive, MAX_LINK_TRANSIT_DEDUP_IDS);
+      }
+
+      if (
+        link.recordedFixedIds.size > MAX_LINK_TRANSIT_DEDUP_IDS ||
+        link.deliveredFixedIds.size > MAX_LINK_TRANSIT_DEDUP_IDS
+      ) {
+        const protectedFixed = new Set<string>();
+        link.fixedInTransit.forEach((r) => protectedFixed.add(r.vehicleId));
+        if (destCtrl) {
+          destCtrl.getQueueSnapshot(link.config.toArrivalDirection, 'fixed').forEach((rec) => {
+            if (rec.type === 'emergency') protectedFixed.add(rec.id);
+          });
+        }
+        this.pruneLinkIdSet(link.recordedFixedIds, protectedFixed, MAX_LINK_TRANSIT_DEDUP_IDS);
+        this.pruneLinkIdSet(link.deliveredFixedIds, protectedFixed, MAX_LINK_TRANSIT_DEDUP_IDS);
+      }
+    });
+  }
+
+  public getLinkDedupStats(): Array<{
+    linkId: string;
+    recordedAdaptiveCount: number;
+    deliveredAdaptiveCount: number;
+    recordedFixedCount: number;
+    deliveredFixedCount: number;
+    adaptiveInTransitCount: number;
+    fixedInTransitCount: number;
+  }> {
+    return this.links.map((link) => ({
+      linkId: link.config.id,
+      recordedAdaptiveCount: link.recordedAdaptiveIds.size,
+      deliveredAdaptiveCount: link.deliveredAdaptiveIds.size,
+      recordedFixedCount: link.recordedFixedIds.size,
+      deliveredFixedCount: link.deliveredFixedIds.size,
+      adaptiveInTransitCount: link.adaptiveInTransit.length,
+      fixedInTransitCount: link.fixedInTransit.length,
+    }));
+  }
+
   /**
    * Updates the interior-node local arrival policy dynamically across interior intersections.
    */
@@ -3447,39 +3586,137 @@ export class CorridorCoordinator {
     });
   }
 
+  /**
+   * Invalidates all in-flight asynchronous corridor backend request tokens and aborts pending HTTP calls
+   * across optimization, emergency sync, advanced prediction, anomaly detection, history, and performance.
+   */
+  private invalidateAllAsyncBackendRequests(resetDispatchCooldowns: boolean = false): void {
+    this.activeCorridorRequestToken = null;
+    this.activeEmergencySyncToken = null;
+    this.activeEmergencySyncRequestId = null;
+    this.activeAdvancedPredToken = null;
+    this.activeAdvancedPredRequestId = null;
+    this.activeAnomalyToken = null;
+    this.activeAnomalyRequestId = null;
+    this.activeHistoryToken = null;
+    this.activeHistoryRequestId = null;
+    this.activePerfToken = null;
+    this.activePerfRequestId = null;
+
+    if (resetDispatchCooldowns) {
+      this.lastAcceptedCorridorDispatchSimSec = -1;
+      this.lastCorridorDispatchSimSec = -10;
+      this.lastEmergencySyncDispatchSimSec = -10;
+      this.lastAdvancedPredDispatchSimSec = -10;
+      this.lastAnomalyDispatchSimSec = -10;
+    }
+
+    backendClient.invalidateCorridorOptimizationRequest();
+    backendClient.invalidateEmergencyRequests();
+    backendClient.invalidateAdvancedPredictionRequests();
+    backendClient.invalidateAnomalyRequests();
+    backendClient.invalidateHistoricalRequests();
+    backendClient.invalidatePerformanceRequests();
+  }
+
+  /**
+   * AUD-02: Propagates backend health-probe connectivity state across Stages 6.3-7.4
+   * synchronization indicators without discarding local simulation or historical data.
+   */
+  public syncBackendConnectivity(alive: boolean): void {
+    if (!alive) {
+      this.activeOptimizerSource = 'local';
+      this.invalidateAllAsyncBackendRequests(false);
+      this.orderedNodeIds.forEach((id) => {
+        const ctrl = this.controllers.get(id);
+        if (ctrl) ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
+      });
+
+      const targetStatus = this.useBackendOptimizer ? 'offline' : 'fallback_local';
+      this.backendEmergencyStatus.syncStatus = targetStatus;
+      this.historicalSyncStatus = targetStatus;
+      this.perfSyncStatus = targetStatus;
+
+      if (!this.latestAdvancedPrediction) {
+        this.updateLocalAdvancedPrediction(this.buildAdvancedCorridorPredictionRequest(this.corridorSecond));
+      }
+      if (this.latestAdvancedPrediction) {
+        this.latestAdvancedPrediction.source = 'local';
+        this.latestAdvancedPrediction.syncStatus = targetStatus;
+      }
+
+      if (!this.latestAnomalySnapshot) {
+        this.updateLocalAnomalies(this.buildAnomalyEvaluationRequest());
+      }
+      if (this.latestAnomalySnapshot) {
+        this.latestAnomalySnapshot.source = 'local';
+        this.latestAnomalySnapshot.syncStatus = targetStatus;
+      }
+
+      if (this.useBackendOptimizer) {
+        this.backendEmergencyStatus.lastError =
+          'Backend unreachable; deterministic local emergency control active';
+        if (this.latestAdvancedPrediction) {
+          this.latestAdvancedPrediction.lastError =
+            'Backend unreachable; deterministic local prediction active';
+        }
+        if (this.latestAnomalySnapshot) {
+          this.latestAnomalySnapshot.lastError =
+            'Backend unreachable; deterministic local anomaly detector active';
+        }
+        this.historicalLastError =
+          'Backend unreachable; deterministic local historical repository active';
+        this.perfLastError = 'Backend unreachable; deterministic local analytics active';
+      }
+      return;
+    }
+
+    // On reconnection, restore local-ready status and reset dispatch cooldowns without fabricating 'synced'
+    if (this.useBackendOptimizer) {
+      if (this.backendEmergencyStatus.syncStatus === 'offline') {
+        this.backendEmergencyStatus.syncStatus = 'fallback_local';
+        this.backendEmergencyStatus.lastError = null;
+      }
+      if (this.latestAdvancedPrediction && this.latestAdvancedPrediction.syncStatus === 'offline') {
+        this.latestAdvancedPrediction.syncStatus = 'fallback_local';
+        this.latestAdvancedPrediction.lastError = null;
+      }
+      if (this.latestAnomalySnapshot && this.latestAnomalySnapshot.syncStatus === 'offline') {
+        this.latestAnomalySnapshot.syncStatus = 'fallback_local';
+        this.latestAnomalySnapshot.lastError = null;
+      }
+      if (this.historicalSyncStatus === 'offline') {
+        this.historicalSyncStatus = 'fallback_local';
+        this.historicalLastError = null;
+      }
+      if (this.perfSyncStatus === 'offline') {
+        this.perfSyncStatus = 'fallback_local';
+        this.perfLastError = null;
+      }
+      this.lastCorridorDispatchSimSec = -10;
+      this.lastEmergencySyncDispatchSimSec = -10;
+      this.lastAdvancedPredDispatchSimSec = -10;
+      this.lastAnomalyDispatchSimSec = -10;
+    }
+  }
+
   public setUseBackendOptimizer(enabled: boolean): void {
     this.useBackendOptimizer = enabled;
     if (!enabled) {
       this.activeOptimizerSource = 'local';
-      this.activeCorridorRequestToken = null;
       this.lastAcceptedCorridorDispatchSimSec = -1;
-      this.activeEmergencySyncToken = null;
-      this.activeEmergencySyncRequestId = null;
+      this.invalidateAllAsyncBackendRequests(false);
       this.backendEmergencyStatus.syncStatus = 'fallback_local';
-      this.activeAdvancedPredToken = null;
-      this.activeAdvancedPredRequestId = null;
       if (this.latestAdvancedPrediction) {
         this.latestAdvancedPrediction.syncStatus = 'fallback_local';
         this.latestAdvancedPrediction.source = 'local';
       }
-      this.activeAnomalyToken = null;
-      this.activeAnomalyRequestId = null;
       if (this.latestAnomalySnapshot) {
         this.latestAnomalySnapshot.syncStatus = 'fallback_local';
         this.latestAnomalySnapshot.source = 'local';
       }
-      this.activeHistoryToken = null;
-      this.activeHistoryRequestId = null;
       this.historicalSyncStatus = 'fallback_local';
-      this.activePerfToken = null;
-      this.activePerfRequestId = null;
       this.perfSyncStatus = 'fallback_local';
-      backendClient.invalidateCorridorOptimizationRequest();
-      backendClient.invalidateEmergencyRequests();
-      backendClient.invalidateAdvancedPredictionRequests();
-      backendClient.invalidateAnomalyRequests();
-      backendClient.invalidateHistoricalRequests();
-      backendClient.invalidatePerformanceRequests();
     }
     this.orderedNodeIds.forEach((id) => {
       const ctrl = this.controllers.get(id);
@@ -3511,25 +3748,25 @@ export class CorridorCoordinator {
     if (nextStrategy !== 'fixed' && nextStrategy !== 'webster' && nextStrategy !== 'predictive') {
       return;
     }
+    const anyNodeChanged = this.orderedNodeIds.some(
+      (id) => this.controllers.get(id)?.getStrategy() !== nextStrategy
+    );
+    if (this.strategy === nextStrategy && !anyNodeChanged) {
+      return;
+    }
+
     this.strategy = nextStrategy;
     this.corridorStrategyVersion += 1;
-    this.activeCorridorRequestToken = null;
-    this.lastAcceptedCorridorDispatchSimSec = -1;
-    this.lastCorridorDispatchSimSec = -10;
-    this.activeEmergencySyncToken = null;
-    this.activeEmergencySyncRequestId = null;
-    this.lastEmergencySyncDispatchSimSec = -10;
-    this.activeAdvancedPredToken = null;
-    this.activeAdvancedPredRequestId = null;
-    this.lastAdvancedPredDispatchSimSec = -10;
-    this.activeAnomalyToken = null;
-    this.activeAnomalyRequestId = null;
-    this.lastAnomalyDispatchSimSec = -10;
     this.activeOptimizerSource = 'local';
-    backendClient.invalidateCorridorOptimizationRequest();
-    backendClient.invalidateEmergencyRequests();
-    backendClient.invalidateAdvancedPredictionRequests();
-    backendClient.invalidateAnomalyRequests();
+    this.invalidateAllAsyncBackendRequests(true);
+
+    if (this.historicalSyncStatus === 'syncing') {
+      this.historicalSyncStatus =
+        this.historicalLastBackendSyncSimSec !== null ? 'synced' : 'fallback_local';
+    }
+    if (this.perfSyncStatus === 'syncing') {
+      this.perfSyncStatus = this.perfLastBackendSyncSimSec !== null ? 'synced' : 'fallback_local';
+    }
 
     this.orderedNodeIds.forEach((id) => {
       this.controllers.get(id)?.setStrategy(nextStrategy);
@@ -3549,25 +3786,21 @@ export class CorridorCoordinator {
     }
     const ctrl = this.controllers.get(intersectionId);
     if (!ctrl) return false;
+    if (ctrl.getStrategy() === nextStrategy) {
+      return false;
+    }
 
     ctrl.setStrategy(nextStrategy);
     this.corridorStrategyVersion += 1;
-    this.activeCorridorRequestToken = null;
-    this.lastAcceptedCorridorDispatchSimSec = -1;
-    this.lastCorridorDispatchSimSec = -10;
-    this.activeEmergencySyncToken = null;
-    this.activeEmergencySyncRequestId = null;
-    this.lastEmergencySyncDispatchSimSec = -10;
-    this.activeAdvancedPredToken = null;
-    this.activeAdvancedPredRequestId = null;
-    this.lastAdvancedPredDispatchSimSec = -10;
-    this.activeAnomalyToken = null;
-    this.activeAnomalyRequestId = null;
-    this.lastAnomalyDispatchSimSec = -10;
-    backendClient.invalidateCorridorOptimizationRequest();
-    backendClient.invalidateEmergencyRequests();
-    backendClient.invalidateAdvancedPredictionRequests();
-    backendClient.invalidateAnomalyRequests();
+    this.invalidateAllAsyncBackendRequests(true);
+
+    if (this.historicalSyncStatus === 'syncing') {
+      this.historicalSyncStatus =
+        this.historicalLastBackendSyncSimSec !== null ? 'synced' : 'fallback_local';
+    }
+    if (this.perfSyncStatus === 'syncing') {
+      this.perfSyncStatus = this.perfLastBackendSyncSimSec !== null ? 'synced' : 'fallback_local';
+    }
     return true;
   }
 
