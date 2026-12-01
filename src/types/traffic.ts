@@ -192,6 +192,8 @@ export interface IntersectionControllerState {
   optimizationHistory: OptimizationDecision[];
   activityLogs: AIActivityLogEntry[];
   trafficBreakdown?: TrafficFlowBreakdown;
+  safetyRejections?: SafetyRejectionRecord[];
+  lastSafetyValidation?: SafetyValidationResult | null;
 }
 
 export interface CorridorTransitRecord {
@@ -323,6 +325,46 @@ export interface IntersectionOptimizationDecision {
     ewScore: number;
     starvationThreshold: number;
   };
+}
+
+export type SafetyViolationCode =
+  | 'DURATION_OUT_OF_BOUNDS'
+  | 'INVALID_PHASE_NAME'
+  | 'UNSAFE_SIGNAL_TRANSITION'
+  | 'EMERGENCY_PRIORITY_CONFLICT'
+  | 'STARVATION_OVERRIDE_CONFLICT'
+  | 'CONFLICTING_APPROACH_SIGNAL'
+  | 'CLEARANCE_BYPASS_ATTEMPT'
+  | 'CONGESTION_STATUS_INVALID';
+
+export interface SafetyViolationDetail {
+  code: SafetyViolationCode;
+  message: string;
+  field?: string;
+}
+
+export interface SafetyValidationResult {
+  valid: boolean;
+  intersectionId?: string;
+  source: 'local' | 'backend' | 'corridor' | 'manual';
+  violations: SafetyViolationDetail[];
+  checkedAtSimSec: number;
+  decisionId?: string;
+  proposedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  proposedDuration: number;
+}
+
+export interface SafetyRejectionRecord {
+  id: string;
+  intersectionId: string;
+  timestamp: string;
+  simulationSecond: number;
+  source: 'local' | 'backend' | 'corridor' | 'manual';
+  proposedPhase: 'NORTH_SOUTH' | 'EAST_WEST';
+  proposedDuration: number;
+  currentPhase: SignalState;
+  violations: SafetyViolationDetail[];
+  actionTaken: string;
 }
 
 export interface CorridorOptimizationResponse {

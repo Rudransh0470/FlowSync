@@ -131,6 +131,7 @@ export class CorridorCoordinator {
   public activeOptimizerSource: 'local' | 'backend' = 'local';
   private isCorridorBackendCallPending: boolean = false;
   private lastCorridorDispatchSimSec: number = -10;
+  private diagnosticSequence: number = 0;
   public corridorDiagnostics: AIActivityLogEntry[] = [];
 
   // Explicit configurable demand policy for interior intersections
@@ -704,7 +705,7 @@ export class CorridorCoordinator {
     intersectionId?: string
   ): void {
     const entry: AIActivityLogEntry = {
-      id: `corridor-diag-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: `corridor-diag-t${this.corridorSecond}-s${++this.diagnosticSequence}`,
       intersectionId,
       timestamp: new Date().toLocaleTimeString(),
       eventType,
@@ -862,6 +863,7 @@ export class CorridorCoordinator {
     this.corridorEpoch += 1;
     this.corridorSecond = 0;
     this.lastCorridorDispatchSimSec = -10;
+    this.diagnosticSequence = 0;
     this.activeOptimizerSource = 'local';
     this.activeCoordinatedNodes = [];
     this.corridorDiagnostics = [];

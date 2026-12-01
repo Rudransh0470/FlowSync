@@ -87,6 +87,10 @@ export class TrafficSimulationEngine {
     return this.primaryController.optimizationHistory;
   }
 
+  public get safetyRejections() {
+    return this.primaryController.getSafetyRejections();
+  }
+
   public get comparisonHistory() {
     return this.primaryController.comparisonHistory;
   }

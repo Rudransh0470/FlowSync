@@ -4,6 +4,17 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, List, Dict, Literal
 import time
 
+try:
+    from services.safety_validator import (
+        VALID_SIGNAL_PHASES,
+        enforce_safe_decision_bounds,
+    )
+except ImportError:
+    from backend.services.safety_validator import (
+        VALID_SIGNAL_PHASES,
+        enforce_safe_decision_bounds,
+    )
+
 app = FastAPI(
     title="FlowSync Traffic Optimization Engine API",
     description="Deterministic rule-based adaptive traffic signal optimization service. No machine learning models utilized.",
@@ -21,14 +32,6 @@ app.add_middleware(
 
 START_TIME = time.time()
 
-VALID_SIGNAL_PHASES = {
-    "NORTH_SOUTH_GREEN",
-    "NORTH_SOUTH_YELLOW",
-    "ALL_RED",
-    "EAST_WEST_GREEN",
-    "EAST_WEST_YELLOW",
-}
-
 
 class OptimizationRequest(BaseModel):
     nsVehicles: int = Field(..., ge=0, description="Total queued vehicles on North and South approaches")
@@ -41,6 +44,13 @@ class OptimizationRequest(BaseModel):
     minGreen: Optional[int] = Field(10, ge=1, description="Minimum green duration constraint in seconds")
     maxGreen: Optional[int] = Field(60, ge=1, description="Maximum green duration constraint in seconds")
     starvationThreshold: Optional[int] = Field(50, ge=1, description="Wait time threshold for anti-starvation override")
+
+    @field_validator("currentPhase")
+    @classmethod
+    def validate_opt_current_phase(cls, v: str) -> str:
+        if v not in VALID_SIGNAL_PHASES:
+            raise ValueError(f"Unsupported currentPhase '{v}'. Must be one of {sorted(VALID_SIGNAL_PHASES)}")
+        return v
 
 
 class OptimizationMetrics(BaseModel):
@@ -274,10 +284,25 @@ def evaluate_single_intersection_optimization(
                 recommended_green = min(max_green, max(min_green, min_green + extra))
                 reason = f"DEMAND RETENTION: North-South arterial flow maintained based on steady volume ({ns_score} pts)."
 
+    safe_selected, safe_green, safe_congestion, safety_report = enforce_safe_decision_bounds(
+        selected_phase=selected,
+        recommended_green_duration=recommended_green,
+        congestion_status=congestion,
+        current_phase=req.currentPhase,
+        min_green=min_green,
+        max_green=max_green,
+        starvation_threshold=starvation_threshold,
+        ns_max_wait=req.nsMaxWaitTime,
+        ew_max_wait=req.ewMaxWaitTime,
+        emergency_direction=emergency_direction,  # type: ignore[arg-type]
+    )
+    if safety_report.corrected:
+        reason = f"{reason} [SAFETY GUARD ADJUSTED: {'; '.join(safety_report.violations)}]"
+
     return OptimizationResponse(
-        selectedPhase=selected,
-        recommendedGreenDuration=recommended_green,
-        congestionStatus=congestion,
+        selectedPhase=safe_selected,
+        recommendedGreenDuration=safe_green,
+        congestionStatus=safe_congestion,
         reason=reason,
         algorithm="Deterministic Heuristic Queue-Weighted Scoring (No ML/Neural Network)",
         metrics=OptimizationMetrics(
@@ -491,11 +516,31 @@ def optimize_corridor(req: CorridorOptimizationRequest):
                             f"Local East-West surge ({ew_local:.0f}) exceeded green-wave retention bonus (+{applied_bonus:.0f})"
                         )
 
+        validated_phase, validated_green, validated_congestion, node_safety_report = enforce_safe_decision_bounds(
+            selected_phase=selected_phase,
+            recommended_green_duration=recommended_green,
+            congestion_status=base_result.congestionStatus,
+            current_phase=node.currentPhase,
+            min_green=min_green,
+            max_green=max_green,
+            starvation_threshold=starvation_threshold,
+            ns_max_wait=node.nsMaxWaitTime,
+            ew_max_wait=node.ewMaxWaitTime,
+            emergency_direction=node.emergencyDirection,
+        )
+        if node_safety_report.corrected:
+            if green_wave_applied and node.intersectionId in coordinated_nodes:
+                coordinated_nodes.remove(node.intersectionId)
+            green_wave_applied = False
+            applied_bonus = 0.0
+            suppression_reason = "Safety validator rejected unsafe proposal before output"
+            reason = f"{reason} [SAFETY GUARD: {'; '.join(node_safety_report.violations)}]"
+
         decisions[node.intersectionId] = IntersectionOptimizationDecision(
             intersectionId=node.intersectionId,
-            selectedPhase=selected_phase,
-            recommendedGreenDuration=recommended_green,
-            congestionStatus=base_result.congestionStatus,
+            selectedPhase=validated_phase,
+            recommendedGreenDuration=validated_green,
+            congestionStatus=validated_congestion,
             greenWaveEligible=green_wave_eligible,
             greenWaveApplied=green_wave_applied,
             spillbackThrottled=spillback_throttled,

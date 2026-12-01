@@ -8,6 +8,8 @@ import {
   IntersectionControllerState,
   IntersectionData,
   OptimizationDecision,
+  SafetyRejectionRecord,
+  SafetyValidationResult,
   SignalState,
   SimulationConfig,
   TrafficFlowBreakdown,
@@ -18,6 +20,12 @@ import { runAdaptiveOptimization } from './adaptiveOptimizer';
 import { DeterministicTrafficArrivals } from './arrivalGenerator';
 import { FixedTimeController, FixedTimePlan } from './fixedTimeController';
 import { getDirectionLights, verifySignalSafety } from './safetyStateMachine';
+import {
+  createSafetyRejectionRecord,
+  validateOptimizationDecision,
+  validateSignalTransitionStep,
+} from './safetyValidator';
+import { deterministicEventId, hashSeededUnit } from './seededRandom';
 
 export type DepartureOutcome = boolean | 'transfer' | 'exit' | 'reject';
 
@@ -102,6 +110,9 @@ export class IntersectionController {
   // History & Logs
   public activityLogs: AIActivityLogEntry[] = [];
   public optimizationHistory: OptimizationDecision[] = [];
+  public safetyRejections: SafetyRejectionRecord[] = [];
+  public lastSafetyValidation: SafetyValidationResult | null = null;
+  private eventSequence: number = 0;
   public comparisonHistory: Array<{
     time: number;
     fixedWait: number;
@@ -250,6 +261,31 @@ export class IntersectionController {
       return false;
     }
 
+    const validation = validateOptimizationDecision({
+      decision,
+      source: 'corridor',
+      intersectionId: this.id,
+      currentPhase: this.intersection.currentPhase,
+      phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+      config: this.config,
+      approaches: this.intersection.approaches,
+      emergencyActive: this.intersection.emergencyActive,
+      emergencyDirection: this.intersection.emergencyDirection,
+      checkedAtSimSec: this.simulationSecond,
+    });
+    this.lastSafetyValidation = validation;
+
+    if (!validation.valid) {
+      this.recordSafetyRejection(
+        decision,
+        validation,
+        'Rejected external corridor optimization recommendation; retained safe local fallback.'
+      );
+      this.cachedBackendRecommendation = null;
+      this.activeOptimizerSource = 'local';
+      return false;
+    }
+
     this.cachedBackendRecommendation = {
       decision: {
         ...decision,
@@ -295,7 +331,11 @@ export class IntersectionController {
         }
 
         const type: InternalVehicleRecord['type'] =
-          this.intersection.emergencyDirection === dir && i === 0 ? 'emergency' : Math.random() < 0.1 ? 'bus' : 'car';
+          this.intersection.emergencyDirection === dir && i === 0
+            ? 'emergency'
+            : hashSeededUnit(this.arrivalSeed, t, dir, i, 'veh-type') < 0.1
+            ? 'bus'
+            : 'car';
 
         const record: InternalVehicleRecord = {
           id: `veh-${t}-${this.id}-${dir}-${i}`,
@@ -374,8 +414,41 @@ export class IntersectionController {
       this.cachedBackendRecommendation &&
       !this.intersection.emergencyActive
     ) {
-      optimization = this.cachedBackendRecommendation.decision;
-      this.activeOptimizerSource = 'backend';
+      const candidate = this.cachedBackendRecommendation.decision;
+      const cacheValidation = validateOptimizationDecision({
+        decision: candidate,
+        source: candidate.greenWave ? 'corridor' : 'backend',
+        intersectionId: this.id,
+        currentPhase: current,
+        phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+        config: this.config,
+        approaches: this.intersection.approaches,
+        emergencyActive: this.intersection.emergencyActive,
+        emergencyDirection: this.intersection.emergencyDirection,
+        checkedAtSimSec: this.simulationSecond,
+      });
+      this.lastSafetyValidation = cacheValidation;
+
+      if (cacheValidation.valid) {
+        optimization = candidate;
+        this.activeOptimizerSource = 'backend';
+      } else {
+        this.recordSafetyRejection(
+          candidate,
+          cacheValidation,
+          'Rejected stale/unsafe cached backend recommendation before application; reverting to local optimizer.'
+        );
+        this.cachedBackendRecommendation = null;
+        optimization = runAdaptiveOptimization({
+          approaches: this.intersection.approaches,
+          currentPhase: current,
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          emergencyDirection: this.intersection.emergencyDirection,
+        });
+        optimization.intersectionId = this.id;
+        this.activeOptimizerSource = 'local';
+      }
     } else {
       optimization = runAdaptiveOptimization({
         approaches: this.intersection.approaches,
@@ -386,6 +459,34 @@ export class IntersectionController {
       });
       optimization.intersectionId = this.id;
       this.activeOptimizerSource = 'local';
+
+      const localValidation = validateOptimizationDecision({
+        decision: optimization,
+        source: 'local',
+        intersectionId: this.id,
+        currentPhase: current,
+        phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+        config: this.config,
+        approaches: this.intersection.approaches,
+        emergencyActive: this.intersection.emergencyActive,
+        emergencyDirection: this.intersection.emergencyDirection,
+        checkedAtSimSec: this.simulationSecond,
+      });
+      this.lastSafetyValidation = localValidation;
+      if (!localValidation.valid) {
+        this.recordSafetyRejection(
+          optimization,
+          localValidation,
+          'Local optimizer decision violated safety bounds; clamping recommendation within safe bounds.'
+        );
+        optimization = {
+          ...optimization,
+          recommendedGreenDuration: Math.max(
+            this.config.minGreenTime,
+            Math.min(this.config.maxGreenTime, Math.round(optimization.recommendedGreenDuration))
+          ),
+        };
+      }
     }
 
     this.intersection.overallCongestion = optimization.congestionStatus;
@@ -400,43 +501,80 @@ export class IntersectionController {
         optimization.selectedPhase === 'EAST_WEST' && this.intersection.phaseTimeElapsed >= this.config.minGreenTime;
 
       if (maxGreenExceeded || starvationActive || optimizerWantsChange) {
-        this.intersection.currentPhase = 'NORTH_SOUTH_YELLOW';
-        this.intersection.phaseTimeElapsed = 0;
-        this.intersection.phaseTimeTotal = this.config.yellowTime;
-        this.intersection.targetPhase = 'EAST_WEST_GREEN';
-        this.intersection.activeClearance = true;
+        const transitionCheck = validateSignalTransitionStep({
+          from: current,
+          to: 'NORTH_SOUTH_YELLOW',
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          starvationOverrideActive: starvationActive,
+          intersectionId: this.id,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        if (transitionCheck.valid) {
+          this.intersection.currentPhase = 'NORTH_SOUTH_YELLOW';
+          this.intersection.phaseTimeElapsed = 0;
+          this.intersection.phaseTimeTotal = this.config.yellowTime;
+          this.intersection.targetPhase = 'EAST_WEST_GREEN';
+          this.intersection.activeClearance = true;
 
-        this.logOptimizationEvent(optimization);
+          this.logOptimizationEvent(optimization);
+        } else {
+          this.recordSafetyRejection(
+            optimization,
+            transitionCheck,
+            'Blocked unsafe transition out of NORTH_SOUTH_GREEN before safety constraints satisfied.'
+          );
+        }
       } else {
         this.intersection.phaseTimeTotal = optimization.recommendedGreenDuration;
       }
     } else if (current === 'NORTH_SOUTH_YELLOW') {
       this.intersection.activeClearance = true;
       if (this.intersection.phaseTimeElapsed >= this.config.yellowTime) {
-        this.intersection.currentPhase = 'ALL_RED';
-        this.intersection.phaseTimeElapsed = 0;
-        this.intersection.phaseTimeTotal = this.config.allRedTime;
-        this.intersection.targetPhase = 'EAST_WEST_GREEN';
+        const transitionCheck = validateSignalTransitionStep({
+          from: current,
+          to: 'ALL_RED',
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          intersectionId: this.id,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        if (transitionCheck.valid) {
+          this.intersection.currentPhase = 'ALL_RED';
+          this.intersection.phaseTimeElapsed = 0;
+          this.intersection.phaseTimeTotal = this.config.allRedTime;
+          this.intersection.targetPhase = 'EAST_WEST_GREEN';
+        }
       }
     } else if (current === 'ALL_RED') {
       this.intersection.activeClearance = true;
       if (this.intersection.phaseTimeElapsed >= this.config.allRedTime) {
-        this.intersection.currentPhase = this.intersection.targetPhase;
-        this.intersection.phaseTimeElapsed = 0;
-        this.intersection.phaseTimeTotal = optimization.recommendedGreenDuration;
-        this.intersection.activeClearance = false;
+        const transitionCheck = validateSignalTransitionStep({
+          from: current,
+          to: this.intersection.targetPhase,
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          intersectionId: this.id,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        if (transitionCheck.valid) {
+          this.intersection.currentPhase = this.intersection.targetPhase;
+          this.intersection.phaseTimeElapsed = 0;
+          this.intersection.phaseTimeTotal = optimization.recommendedGreenDuration;
+          this.intersection.activeClearance = false;
 
-        this.logActivity(
-          'PHASE_CHANGE',
-          `Signal Phase Changed to ${this.intersection.currentPhase}`,
-          `Transition completed with yellow and all-red clearance. Allocated ${this.intersection.phaseTimeTotal}s green.`,
-          {
-            intersectionId: this.id,
-            phase: this.intersection.currentPhase,
-            greenDuration: this.intersection.phaseTimeTotal,
-          },
-          'success'
-        );
+          this.logActivity(
+            'PHASE_CHANGE',
+            `Signal Phase Changed to ${this.intersection.currentPhase}`,
+            `Transition completed with yellow and all-red clearance. Allocated ${this.intersection.phaseTimeTotal}s green.`,
+            {
+              intersectionId: this.id,
+              phase: this.intersection.currentPhase,
+              greenDuration: this.intersection.phaseTimeTotal,
+            },
+            'success'
+          );
+        }
       }
     } else if (current === 'EAST_WEST_GREEN') {
       this.intersection.activeClearance = false;
@@ -447,23 +585,50 @@ export class IntersectionController {
         optimization.selectedPhase === 'NORTH_SOUTH' && this.intersection.phaseTimeElapsed >= this.config.minGreenTime;
 
       if (maxGreenExceeded || starvationActive || optimizerWantsChange) {
-        this.intersection.currentPhase = 'EAST_WEST_YELLOW';
-        this.intersection.phaseTimeElapsed = 0;
-        this.intersection.phaseTimeTotal = this.config.yellowTime;
-        this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
-        this.intersection.activeClearance = true;
+        const transitionCheck = validateSignalTransitionStep({
+          from: current,
+          to: 'EAST_WEST_YELLOW',
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          starvationOverrideActive: starvationActive,
+          intersectionId: this.id,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        if (transitionCheck.valid) {
+          this.intersection.currentPhase = 'EAST_WEST_YELLOW';
+          this.intersection.phaseTimeElapsed = 0;
+          this.intersection.phaseTimeTotal = this.config.yellowTime;
+          this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
+          this.intersection.activeClearance = true;
 
-        this.logOptimizationEvent(optimization);
+          this.logOptimizationEvent(optimization);
+        } else {
+          this.recordSafetyRejection(
+            optimization,
+            transitionCheck,
+            'Blocked unsafe transition out of EAST_WEST_GREEN before safety constraints satisfied.'
+          );
+        }
       } else {
         this.intersection.phaseTimeTotal = optimization.recommendedGreenDuration;
       }
     } else if (current === 'EAST_WEST_YELLOW') {
       this.intersection.activeClearance = true;
       if (this.intersection.phaseTimeElapsed >= this.config.yellowTime) {
-        this.intersection.currentPhase = 'ALL_RED';
-        this.intersection.phaseTimeElapsed = 0;
-        this.intersection.phaseTimeTotal = this.config.allRedTime;
-        this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
+        const transitionCheck = validateSignalTransitionStep({
+          from: current,
+          to: 'ALL_RED',
+          phaseElapsed: this.intersection.phaseTimeElapsed,
+          config: this.config,
+          intersectionId: this.id,
+          checkedAtSimSec: this.simulationSecond,
+        });
+        if (transitionCheck.valid) {
+          this.intersection.currentPhase = 'ALL_RED';
+          this.intersection.phaseTimeElapsed = 0;
+          this.intersection.phaseTimeTotal = this.config.allRedTime;
+          this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
+        }
       }
     }
 
@@ -555,6 +720,31 @@ export class IntersectionController {
             },
           };
 
+          const validation = validateOptimizationDecision({
+            decision,
+            source: 'backend',
+            intersectionId: this.id,
+            currentPhase: this.intersection.currentPhase,
+            phaseTimeElapsed: this.intersection.phaseTimeElapsed,
+            config: this.config,
+            approaches: this.intersection.approaches,
+            emergencyActive: this.intersection.emergencyActive,
+            emergencyDirection: this.intersection.emergencyDirection,
+            checkedAtSimSec: this.simulationSecond,
+          });
+          this.lastSafetyValidation = validation;
+
+          if (!validation.valid) {
+            this.recordSafetyRejection(
+              decision,
+              validation,
+              'Rejected invalid backend optimization response prior to caching; kept safe local fallback.'
+            );
+            this.cachedBackendRecommendation = null;
+            this.activeOptimizerSource = 'local';
+            return;
+          }
+
           this.cachedBackendRecommendation = {
             decision,
             dispatchSimSec,
@@ -600,7 +790,8 @@ export class IntersectionController {
       if (queue.length === 0) return;
 
       const chance = light === 'GREEN' ? 0.65 : light === 'YELLOW' ? 0.25 : 0;
-      if (chance > 0 && Math.random() < chance) {
+      const roll = hashSeededUnit(this.arrivalSeed, this.simulationSecond, dir, 'lane-depart');
+      if (chance > 0 && roll < chance) {
         const candidate = queue[0];
         if (!candidate) return;
 
@@ -837,6 +1028,42 @@ export class IntersectionController {
     );
   }
 
+  private recordSafetyRejection(
+    decision: OptimizationDecision,
+    validation: SafetyValidationResult,
+    actionTaken: string
+  ): void {
+    const record = createSafetyRejectionRecord(
+      this.id,
+      this.intersection.currentPhase,
+      validation,
+      actionTaken,
+      ++this.eventSequence
+    );
+    this.safetyRejections.unshift(record);
+    if (this.safetyRejections.length > 50) {
+      this.safetyRejections.pop();
+    }
+
+    const summary = validation.violations.map((v) => `[${v.code}] ${v.message}`).join(' | ');
+    this.logActivity(
+      'SAFETY_CHECK',
+      `Safety Validator Rejected ${validation.source.toUpperCase()} Proposal`,
+      `${summary} -> ${actionTaken}`,
+      {
+        intersectionId: this.id,
+        proposedPhase: decision.selectedPhase,
+        proposedDuration: decision.recommendedGreenDuration,
+        source: validation.source === 'corridor' || validation.source === 'backend' ? 'backend' : 'local',
+      },
+      'warning'
+    );
+  }
+
+  public getSafetyRejections(): SafetyRejectionRecord[] {
+    return [...this.safetyRejections];
+  }
+
   public logActivity(
     eventType: AIActivityLogEntry['eventType'],
     title: string,
@@ -845,7 +1072,7 @@ export class IntersectionController {
     severity: AIActivityLogEntry['severity'] = 'info'
   ): void {
     const entry: AIActivityLogEntry = {
-      id: `log-${this.id}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: deterministicEventId(`log-${this.id}`, this.simulationSecond, ++this.eventSequence),
       intersectionId: this.id,
       timestamp: new Date().toLocaleTimeString(),
       eventType,
@@ -931,12 +1158,17 @@ export class IntersectionController {
       optimizationHistory: [...this.optimizationHistory],
       activityLogs: [...this.activityLogs],
       trafficBreakdown: this.getTrafficBreakdown(),
+      safetyRejections: [...this.safetyRejections],
+      lastSafetyValidation: this.lastSafetyValidation,
     };
   }
 
   public reset(): void {
     this.simulationEpoch += 1;
     this.simulationSecond = 0;
+    this.eventSequence = 0;
+    this.safetyRejections = [];
+    this.lastSafetyValidation = null;
     this.totalWaitTimeServed = 0;
     this.totalVehiclesServed = 0;
     this.peakQueue = 0;
@@ -1004,21 +1236,44 @@ export class IntersectionController {
    * Never switches conflicting greens directly.
    */
   public requestPhaseTransition(targetPhase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN'): boolean {
-    if (targetPhase === 'NORTH_SOUTH_GREEN' && this.intersection.currentPhase === 'EAST_WEST_GREEN') {
-      this.intersection.currentPhase = 'EAST_WEST_YELLOW';
-      this.intersection.phaseTimeElapsed = 0;
-      this.intersection.phaseTimeTotal = this.config.yellowTime;
-      this.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
-      this.intersection.activeClearance = true;
-    } else if (targetPhase === 'EAST_WEST_GREEN' && this.intersection.currentPhase === 'NORTH_SOUTH_GREEN') {
-      this.intersection.currentPhase = 'NORTH_SOUTH_YELLOW';
-      this.intersection.phaseTimeElapsed = 0;
-      this.intersection.phaseTimeTotal = this.config.yellowTime;
-      this.intersection.targetPhase = 'EAST_WEST_GREEN';
-      this.intersection.activeClearance = true;
-    } else {
+    const intermediateYellow: SignalState | null =
+      targetPhase === 'NORTH_SOUTH_GREEN' && this.intersection.currentPhase === 'EAST_WEST_GREEN'
+        ? 'EAST_WEST_YELLOW'
+        : targetPhase === 'EAST_WEST_GREEN' && this.intersection.currentPhase === 'NORTH_SOUTH_GREEN'
+        ? 'NORTH_SOUTH_YELLOW'
+        : null;
+
+    if (!intermediateYellow) {
       return false;
     }
+
+    const transitionCheck = validateSignalTransitionStep({
+      from: this.intersection.currentPhase,
+      to: intermediateYellow,
+      phaseElapsed: this.intersection.phaseTimeElapsed,
+      config: this.config,
+      isManualOverride: true,
+      intersectionId: this.id,
+      checkedAtSimSec: this.simulationSecond,
+    });
+    this.lastSafetyValidation = transitionCheck;
+
+    if (!transitionCheck.valid) {
+      this.logActivity(
+        'SAFETY_CHECK',
+        'Manual Phase Transition Blocked by Safety Validator',
+        transitionCheck.violations.map((v) => v.message).join(' | '),
+        { intersectionId: this.id, phase: this.intersection.currentPhase },
+        'alert'
+      );
+      return false;
+    }
+
+    this.intersection.currentPhase = intermediateYellow;
+    this.intersection.phaseTimeElapsed = 0;
+    this.intersection.phaseTimeTotal = this.config.yellowTime;
+    this.intersection.targetPhase = targetPhase;
+    this.intersection.activeClearance = true;
 
     const lights = getDirectionLights(this.intersection.currentPhase);
     this.intersection.approaches.north.signalLight = lights.north;
