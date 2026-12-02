@@ -1,14 +1,20 @@
 import React from 'react';
+import { NavLink, useInRouterContext } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   FastForward,
+  GitCompare,
+  Layers,
+  MapPin,
   Pause,
   Play,
   RotateCcw,
   Server,
   ShieldCheck,
+  Sliders,
   StepForward,
   Zap,
 } from 'lucide-react';
@@ -16,6 +22,7 @@ import { useTraffic } from '../context/TrafficContext';
 import { STRATEGY_METADATA_BY_ID } from './corridor/StrategyStatusBadge';
 
 export const Navbar: React.FC = () => {
+  const inRouter = useInRouterContext();
   const {
     intersection,
     simulationSecond,
@@ -189,6 +196,7 @@ export const Navbar: React.FC = () => {
             onChange={(e) => setArrivalRateLevel(e.target.value as any)}
             className="hidden xl:block bg-slate-950 border border-slate-800 text-slate-300 rounded-lg text-xs px-2.5 py-1.5 focus:outline-none focus:border-emerald-500"
             title="Arrival Traffic Pattern"
+            aria-label="Arrival Traffic Pattern"
           >
             <option value="light">Traffic: Light Flow</option>
             <option value="moderate">Traffic: Moderate Normal</option>
@@ -258,6 +266,47 @@ export const Navbar: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Tablet & Mobile Navigation Bar (< lg when Sidebar is hidden) */}
+      <nav
+        aria-label="Mobile and tablet navigation"
+        className="lg:hidden mt-2 pt-2 border-t border-slate-800/80 flex items-center gap-1.5 overflow-x-auto pb-1"
+      >
+        {[
+          { to: '/', label: 'Live Dashboard', icon: Layers },
+          { to: '/map', label: 'Corridor Network', icon: MapPin },
+          { to: '/comparison', label: 'Fixed vs Adaptive', icon: GitCompare },
+          { to: '/optimizer', label: 'Rule Engine & Logs', icon: Cpu },
+          { to: '/safety', label: 'Safety & Diagnostics', icon: ShieldCheck },
+          { to: '/settings', label: 'Configuration', icon: Sliders },
+        ].map(({ to, label, icon: Icon }) =>
+          inRouter ? (
+            <NavLink
+              key={to}
+              to={to}
+              className={({ isActive }) =>
+                `flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 transition-all ${
+                  isActive
+                    ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent'
+                }`
+              }
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{label}</span>
+            </NavLink>
+          ) : (
+            <a
+              key={to}
+              href={to}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 transition-all text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 border border-transparent"
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{label}</span>
+            </a>
+          )
+        )}
+      </nav>
     </header>
   );
 };

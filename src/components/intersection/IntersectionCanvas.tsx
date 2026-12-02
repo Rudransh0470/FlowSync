@@ -111,7 +111,8 @@ export const IntersectionCanvas: React.FC = () => {
       </div>
 
       {/* SVG & Layout Graphic Representation */}
-      <div className="relative w-full max-w-[560px] aspect-square flex items-center justify-center my-4">
+      <div className="w-full overflow-x-auto">
+        <div className="relative w-full min-w-[480px] max-w-[560px] aspect-square flex items-center justify-center my-4 mx-auto">
         {/* Road Cross Overlay */}
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
           {/* North-South Road */}
@@ -272,6 +273,7 @@ export const IntersectionCanvas: React.FC = () => {
           label="West"
           className="absolute bottom-14 left-16 z-30"
         />
+        </div>
       </div>
 
       {/* Safety Interlock Guarantee Banner */}

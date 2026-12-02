@@ -63,6 +63,7 @@ export const SettingsPage: React.FC = () => {
             </p>
             <input
               type="range"
+              aria-label="Minimum Green Time"
               min="5"
               max="25"
               value={config.minGreenTime}
@@ -82,6 +83,7 @@ export const SettingsPage: React.FC = () => {
             </p>
             <input
               type="range"
+              aria-label="Maximum Green Time"
               min="25"
               max="90"
               value={config.maxGreenTime}
@@ -101,6 +103,7 @@ export const SettingsPage: React.FC = () => {
             </p>
             <input
               type="range"
+              aria-label="Yellow Clearance Time"
               min="3"
               max="6"
               value={config.yellowTime}
@@ -120,6 +123,7 @@ export const SettingsPage: React.FC = () => {
             </p>
             <input
               type="range"
+              aria-label="All-Red Clearance Interval"
               min="1"
               max="5"
               value={config.allRedTime}
@@ -139,6 +143,7 @@ export const SettingsPage: React.FC = () => {
             </p>
             <input
               type="range"
+              aria-label="Anti-Starvation Wait Threshold"
               min="20"
               max="90"
               value={config.starvationThreshold}
@@ -204,11 +209,12 @@ export const SettingsPage: React.FC = () => {
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 type="checkbox"
+                aria-label="Toggle Backend Optimization Dispatch"
                 checked={useBackendOptimizer}
                 onChange={(e) => setUseBackendOptimizer(e.target.checked)}
                 className="sr-only peer"
               />
-              <div className="w-11 h-6 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+              <div className="w-11 h-6 bg-slate-800 peer-focus:outline-none peer-focus-visible:ring-2 peer-focus-visible:ring-emerald-400 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
             </label>
           </div>
         </div>
