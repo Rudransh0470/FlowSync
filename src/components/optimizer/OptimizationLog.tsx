@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
-  CheckCircle2,
   Cpu,
   Filter,
   Info,
@@ -10,7 +8,6 @@ import {
   ScrollText,
   ShieldCheck,
   Siren,
-  Sliders,
 } from 'lucide-react';
 import { useTraffic } from '../../context/TrafficContext';
 import { AIActivityLogEntry } from '../../types/traffic';
@@ -28,37 +25,37 @@ export const OptimizationLog: React.FC = () => {
     switch (type) {
       case 'PHASE_CHANGE':
         return {
-          bg: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
+          bg: 'bg-sage-light text-sage border-sage-border',
           icon: RefreshCw,
           label: 'Phase Change',
         };
       case 'OPTIMIZATION_CYCLE':
         return {
-          bg: 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30',
+          bg: 'bg-[#EEF3F8] text-[#3E688A] border-[#D1E0ED]',
           icon: Cpu,
           label: 'Optimizer',
         };
       case 'STARVATION_PREVENTION':
         return {
-          bg: 'bg-amber-500/10 text-amber-400 border-amber-500/30',
+          bg: 'bg-amber-light text-amber-dark border-amber-border',
           icon: AlertTriangle,
           label: 'Anti-Starvation',
         };
       case 'SAFETY_CHECK':
         return {
-          bg: 'bg-blue-500/10 text-blue-400 border-blue-500/30',
+          bg: 'bg-[#F0F5F2] text-[#487358] border-[#CCE0D3]',
           icon: ShieldCheck,
           label: 'Safety Invariant',
         };
       case 'EMERGENCY_OVERRIDE':
         return {
-          bg: 'bg-rose-500/10 text-rose-400 border-rose-500/30',
+          bg: 'bg-traffic-red-light text-[#A8453B] border-[#F5CDCA]',
           icon: Siren,
           label: 'Emergency',
         };
       default:
         return {
-          bg: 'bg-slate-800 text-slate-400 border-slate-700',
+          bg: 'bg-surface-ground text-content-secondary border-surface-border',
           icon: Info,
           label: 'System',
         };
@@ -66,33 +63,33 @@ export const OptimizationLog: React.FC = () => {
   };
 
   return (
-    <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
+    <div className="rounded-2xl bg-white border border-surface-border p-5 space-y-4 shadow-card">
       {/* Header and Filter */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-surface-border">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-sage-light border border-sage-border flex items-center justify-center text-sage">
             <ScrollText className="w-4 h-4" />
           </div>
           <div>
-            <h3 className="text-sm font-bold text-white">AI Activity & Optimization Decision Log</h3>
-            <p className="text-[11px] text-slate-400">
+            <h3 className="text-sm font-bold text-content-primary">Optimization Decision Log</h3>
+            <p className="text-[11px] text-content-secondary">
               Deterministic sequence of all signal decisions and clearance transitions
             </p>
           </div>
         </div>
 
         {/* Filter Badges */}
-        <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px]">
-          <Filter className="w-3.5 h-3.5 text-slate-500 ml-1.5 mr-0.5" />
+        <div className="flex items-center gap-1 bg-surface-ground p-1 rounded-xl border border-surface-border text-xs">
+          <Filter className="w-3.5 h-3.5 text-content-muted ml-1.5 mr-0.5" />
           {['ALL', 'OPTIMIZATION_CYCLE', 'PHASE_CHANGE', 'STARVATION_PREVENTION', 'SAFETY_CHECK', 'EMERGENCY_OVERRIDE'].map(
             (t) => (
               <button
                 key={t}
                 onClick={() => setFilterType(t)}
-                className={`px-2 py-1 rounded transition-all font-medium ${
+                className={`px-2 py-1 rounded-lg transition-all font-medium ${
                   filterType === t
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-sage shadow-xs border border-surface-border'
+                    : 'text-content-secondary hover:text-content-primary'
                 }`}
               >
                 {t === 'ALL'
@@ -115,7 +112,7 @@ export const OptimizationLog: React.FC = () => {
       {/* Log Feed */}
       <div className="space-y-2.5 max-h-[480px] overflow-y-auto pr-1">
         {filteredLogs.length === 0 ? (
-          <div className="p-8 text-center text-slate-500 text-xs bg-slate-950/40 rounded-xl border border-slate-800/80">
+          <div className="p-8 text-center text-content-muted text-xs bg-surface-ground rounded-xl border border-surface-border">
             No activity log entries matching the selected filter.
           </div>
         ) : (
@@ -125,7 +122,7 @@ export const OptimizationLog: React.FC = () => {
             return (
               <div
                 key={entry.id}
-                className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/90 hover:border-slate-700 transition-all space-y-1.5"
+                className="p-3.5 rounded-xl bg-surface-ground border border-surface-border hover:border-sage-border transition-all space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -135,18 +132,18 @@ export const OptimizationLog: React.FC = () => {
                       <Icon className="w-3 h-3" />
                       <span>{badge.label}</span>
                     </span>
-                    <h5 className="text-xs font-bold text-slate-200">{entry.title}</h5>
+                    <h4 className="text-xs font-bold text-content-primary">{entry.title}</h4>
                   </div>
-                  <span className="text-[10.5px] font-mono text-slate-500">{entry.timestamp}</span>
+                  <span className="text-[10.5px] font-mono text-content-muted">{entry.timestamp}</span>
                 </div>
 
-                <p className="text-xs text-slate-300 leading-relaxed pl-1">{entry.description}</p>
+                <p className="text-xs text-content-secondary leading-relaxed pl-1">{entry.description}</p>
 
                 {entry.metadata && Object.keys(entry.metadata).length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1 pl-1 text-[10.5px] text-slate-400 font-mono">
+                  <div className="flex flex-wrap gap-2 pt-1 pl-1 text-[10.5px] text-content-secondary font-mono">
                     {Object.entries(entry.metadata).map(([key, val]) => (
-                      <span key={key} className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
-                        {key}: <strong className="text-slate-200">{String(val)}</strong>
+                      <span key={key} className="bg-white px-2 py-0.5 rounded-md border border-surface-border">
+                        {key}: <strong className="text-content-primary">{String(val)}</strong>
                       </span>
                     ))}
                   </div>

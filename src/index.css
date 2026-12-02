@@ -4,24 +4,42 @@
 
 @layer base {
   body {
-    @apply bg-slate-950 text-slate-100 font-sans;
+    @apply bg-[#F7F7F2] text-[#292E2A] font-sans antialiased;
     overflow-x: hidden;
   }
 }
 
-/* Custom glowing effects for traffic lights */
-.glow-red {
-  box-shadow: 0 0 15px 4px rgba(239, 68, 68, 0.7);
+/* Subtle, authentic traffic signal lens rendering */
+.signal-lamp-red {
+  background-color: #D96A60;
+  box-shadow: 0 0 10px 1px rgba(217, 106, 96, 0.45);
 }
 
-.glow-yellow {
-  box-shadow: 0 0 15px 4px rgba(245, 158, 11, 0.7);
+.signal-lamp-yellow {
+  background-color: #E5B34F;
+  box-shadow: 0 0 10px 1px rgba(229, 179, 79, 0.45);
 }
 
-.glow-green {
-  box-shadow: 0 0 15px 4px rgba(16, 185, 129, 0.7);
+.signal-lamp-green {
+  background-color: #5C9B70;
+  box-shadow: 0 0 10px 1px rgba(92, 155, 112, 0.45);
 }
 
-.glow-emergency {
-  box-shadow: 0 0 20px 6px rgba(59, 130, 246, 0.8);
+/* Custom scrollbar for modern light UI */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #F7F7F2;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D5DAD3;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B6BDB4;
 }

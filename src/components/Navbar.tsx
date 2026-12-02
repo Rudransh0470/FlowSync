@@ -1,20 +1,26 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
-  CheckCircle2,
-  FastForward,
+  Clock,
+  Menu,
   Pause,
   Play,
   RotateCcw,
   Server,
   ShieldCheck,
+  Sparkles,
   StepForward,
+  X,
   Zap,
 } from 'lucide-react';
 import { useTraffic } from '../context/TrafficContext';
 
-export const Navbar: React.FC = () => {
+interface NavbarProps {
+  onMobileMenuToggle?: () => void;
+  mobileMenuOpen?: boolean;
+}
+
+export const Navbar: React.FC<NavbarProps> = ({ onMobileMenuToggle, mobileMenuOpen }) => {
   const {
     intersection,
     simulationSecond,
@@ -32,20 +38,50 @@ export const Navbar: React.FC = () => {
     clearEmergency,
   } = useTraffic();
 
-  const phaseColorMap = {
-    NORTH_SOUTH_GREEN: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50',
-    NORTH_SOUTH_YELLOW: 'bg-amber-500/20 text-amber-400 border-amber-500/50',
-    ALL_RED: 'bg-rose-500/20 text-rose-400 border-rose-500/50',
-    EAST_WEST_GREEN: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/50',
-    EAST_WEST_YELLOW: 'bg-amber-500/20 text-amber-400 border-amber-500/50',
+  const phaseMeta: Record<string, { label: string; bg: string; text: string; dot: string; border: string }> = {
+    NORTH_SOUTH_GREEN: {
+      label: 'N-S Active Green',
+      bg: 'bg-traffic-green-light',
+      text: 'text-[#3E744E]',
+      dot: 'bg-traffic-green',
+      border: 'border-[#C8E4D1]',
+    },
+    NORTH_SOUTH_YELLOW: {
+      label: 'N-S Clearance Yellow',
+      bg: 'bg-traffic-yellow-light',
+      text: 'text-[#9A7025]',
+      dot: 'bg-traffic-yellow',
+      border: 'border-[#F4DEC0]',
+    },
+    ALL_RED: {
+      label: 'All-Red Clearance',
+      bg: 'bg-traffic-red-light',
+      text: 'text-[#A8453B]',
+      dot: 'bg-traffic-red',
+      border: 'border-[#F5CDCA]',
+    },
+    EAST_WEST_GREEN: {
+      label: 'E-W Active Green',
+      bg: 'bg-traffic-green-light',
+      text: 'text-[#3E744E]',
+      dot: 'bg-traffic-green',
+      border: 'border-[#C8E4D1]',
+    },
+    EAST_WEST_YELLOW: {
+      label: 'E-W Clearance Yellow',
+      bg: 'bg-traffic-yellow-light',
+      text: 'text-[#9A7025]',
+      dot: 'bg-traffic-yellow',
+      border: 'border-[#F4DEC0]',
+    },
   };
 
-  const phaseLabelMap = {
-    NORTH_SOUTH_GREEN: 'NS GREEN',
-    NORTH_SOUTH_YELLOW: 'NS YELLOW',
-    ALL_RED: 'ALL RED CLEARANCE',
-    EAST_WEST_GREEN: 'EW GREEN',
-    EAST_WEST_YELLOW: 'EW YELLOW',
+  const currentPhaseStyle = phaseMeta[intersection.currentPhase] || {
+    label: intersection.currentPhase,
+    bg: 'bg-gray-100',
+    text: 'text-gray-700',
+    dot: 'bg-gray-400',
+    border: 'border-gray-200',
   };
 
   const formatSimTime = (secs: number) => {
@@ -55,74 +91,65 @@ export const Navbar: React.FC = () => {
   };
 
   return (
-    <header className="sticky top-0 z-50 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-4 lg:px-6 py-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* Brand & Status */}
+    <header className="sticky top-0 z-40 bg-white border-b border-surface-border px-4 lg:px-6 py-2.5 shadow-card transition-all">
+      <div className="flex items-center justify-between gap-3">
+        {/* Brand & Mobile Hamburger */}
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-lg bg-gradient-to-tr from-emerald-600 via-teal-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-emerald-500/20 ring-1 ring-emerald-400/30">
-              <Activity className="w-5 h-5 text-white animate-pulse" />
+          <button
+            onClick={onMobileMenuToggle}
+            className="lg:hidden p-1.5 rounded-lg text-content-secondary hover:text-content-primary hover:bg-[#F7F7F2] transition-colors"
+            aria-label="Toggle navigation menu"
+          >
+            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-sage flex items-center justify-center text-white shadow-sm">
+              <span className="font-extrabold text-sm tracking-tight">FS</span>
             </div>
             <div>
-              <div className="flex items-center gap-1.5">
-                <span className="font-extrabold text-lg tracking-tight bg-gradient-to-r from-white via-slate-100 to-slate-300 bg-clip-text text-transparent">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-base tracking-tight text-content-primary">
                   FlowSync
                 </span>
-                <span className="text-[10px] uppercase font-bold tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-sage-light text-sage border border-sage-border">
                   Adaptive
                 </span>
               </div>
-              <p className="text-[10.5px] text-slate-400 hidden sm:block">
-                Traffic Signal Optimization & Safety Engine
+              <p className="text-[11px] text-content-secondary hidden sm:block">
+                Traffic Signal Management System
               </p>
             </div>
           </div>
 
-          <div className="hidden md:flex items-center gap-2 pl-2 border-l border-slate-800">
-            {/* Active Phase Pill */}
+          {/* Active Phase Pill (Desktop) */}
+          <div className="hidden xl:flex items-center gap-2 pl-3 ml-2 border-l border-surface-border">
             <div
-              className={`flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-semibold ${
-                phaseColorMap[intersection.currentPhase]
-              }`}
+              className={`flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-semibold ${currentPhaseStyle.bg} ${currentPhaseStyle.text} ${currentPhaseStyle.border}`}
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  intersection.currentPhase.includes('GREEN')
-                    ? 'bg-emerald-400 glow-green'
-                    : intersection.currentPhase.includes('YELLOW')
-                    ? 'bg-amber-400 glow-yellow'
-                    : 'bg-rose-400 glow-red'
-                } animate-pulse`}
-              />
-              <span>{phaseLabelMap[intersection.currentPhase]}</span>
-              <span className="px-1.5 py-0.2 rounded bg-black/40 text-[11px] font-mono">
+              <span className={`w-2 h-2 rounded-full ${currentPhaseStyle.dot}`} />
+              <span>{currentPhaseStyle.label}</span>
+              <span className="px-1.5 py-0.2 rounded bg-white/70 text-[11px] font-mono font-bold ml-0.5">
                 {intersection.countdown}s
               </span>
-            </div>
-
-            {/* Safety Interlock Pill */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800/80 border border-slate-700/80 text-[11px] text-slate-300">
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Safety Interlocks:</span>
-              <span className="text-emerald-400 font-semibold">Active</span>
             </div>
           </div>
         </div>
 
         {/* Global Simulation Controls */}
         <div className="flex items-center gap-2">
-          {/* Sim Timer Display */}
-          <div className="flex items-center gap-1.5 bg-slate-950 px-3 py-1.5 rounded-lg border border-slate-800 font-mono text-xs">
-            <span className="text-slate-500">T+</span>
-            <span className="text-emerald-400 font-bold">{formatSimTime(simulationSecond)}</span>
-            <span className="text-slate-500 text-[10px]">({simulationSecond}s)</span>
+          {/* Clock Display */}
+          <div className="flex items-center gap-1.5 bg-surface-ground px-3 py-1.5 rounded-lg border border-surface-border text-xs font-mono">
+            <Clock className="w-3.5 h-3.5 text-content-secondary" />
+            <span className="text-content-primary font-bold">{formatSimTime(simulationSecond)}</span>
+            <span className="text-content-muted text-[10px]">({simulationSecond}s)</span>
           </div>
 
           {/* Start / Pause Button */}
           {isRunning ? (
             <button
               onClick={pauseSimulation}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-semibold transition-all shadow-sm"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-light hover:bg-amber-100 text-amber-dark border border-amber-border text-xs font-semibold transition-all shadow-sm"
               title="Pause Simulation"
             >
               <Pause className="w-3.5 h-3.5 fill-current" />
@@ -131,7 +158,7 @@ export const Navbar: React.FC = () => {
           ) : (
             <button
               onClick={startSimulation}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-md shadow-emerald-600/30 transition-all hover:scale-[1.02] active:scale-95"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sage hover:bg-sage-dark text-white text-xs font-semibold shadow-sm transition-all"
               title="Start Simulation"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
@@ -143,8 +170,8 @@ export const Navbar: React.FC = () => {
           <button
             onClick={stepSimulationOnce}
             disabled={isRunning}
-            className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-xs font-medium border border-slate-700 transition-all"
-            title="Advance 1 Second"
+            className="hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-surface-ground disabled:opacity-40 text-content-secondary text-xs font-medium border border-surface-border transition-all"
+            title="Step 1 Second"
           >
             <StepForward className="w-3.5 h-3.5" />
             <span className="hidden md:inline">Step</span>
@@ -153,23 +180,23 @@ export const Navbar: React.FC = () => {
           {/* Reset */}
           <button
             onClick={resetSimulation}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/40 text-slate-300 text-xs font-medium border border-slate-700 transition-all"
-            title="Reset Simulation to Initial Seed"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-surface-ground text-content-secondary hover:text-traffic-red text-xs font-medium border border-surface-border transition-all"
+            title="Reset to Baseline Seed"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span className="hidden md:inline">Reset</span>
           </button>
 
           {/* Speed Toggle */}
-          <div className="flex items-center bg-slate-950 rounded-lg p-0.5 border border-slate-800 text-xs">
+          <div className="hidden sm:flex items-center bg-surface-ground rounded-lg p-0.5 border border-surface-border text-xs">
             {([1, 2, 5] as const).map((spd) => (
               <button
                 key={spd}
                 onClick={() => setSimulationSpeed(spd)}
-                className={`px-2 py-1 rounded text-[11px] font-bold transition-all ${
+                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-all ${
                   simulationSpeed === spd
-                    ? 'bg-emerald-600 text-white shadow'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-sage shadow-xs border border-surface-border'
+                    : 'text-content-secondary hover:text-content-primary'
                 }`}
               >
                 {spd}x
@@ -177,47 +204,47 @@ export const Navbar: React.FC = () => {
             ))}
           </div>
 
-          {/* Traffic Density Preset */}
+          {/* Flow Rate Preset */}
           <select
             value={config.arrivalRateLevel}
             onChange={(e) => setArrivalRateLevel(e.target.value as any)}
-            className="hidden xl:block bg-slate-950 border border-slate-800 text-slate-300 rounded-lg text-xs px-2.5 py-1.5 focus:outline-none focus:border-emerald-500"
-            title="Arrival Traffic Pattern"
+            className="hidden lg:block bg-white border border-surface-border text-content-primary rounded-lg text-xs px-2.5 py-1.5 focus:outline-none focus:border-sage font-medium"
+            title="Simulated Arrival Pattern"
           >
-            <option value="light">Traffic: Light Flow</option>
-            <option value="moderate">Traffic: Moderate Normal</option>
-            <option value="rush_hour">Traffic: Rush Hour Surge</option>
-            <option value="incident">Traffic: Incident Wave</option>
+            <option value="light">Flow: Light Off-Peak</option>
+            <option value="moderate">Flow: Moderate Normal</option>
+            <option value="rush_hour">Flow: Rush Hour Surge</option>
+            <option value="incident">Flow: Incident Congestion</option>
           </select>
 
-          {/* Emergency Alert Banner */}
+          {/* Emergency Alert Badge */}
           {intersection.emergencyActive && (
             <button
               onClick={clearEmergency}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold animate-pulse shadow-lg shadow-rose-600/40"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-traffic-red text-white text-xs font-bold animate-pulse shadow-sm"
               title="Click to Clear Emergency Override"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              <span>EMERGENCY: {intersection.emergencyDirection?.toUpperCase()} (Clear)</span>
+              <span className="hidden sm:inline">Priority:</span>
+              <span className="uppercase">{intersection.emergencyDirection}</span>
+              <span className="text-[10px] underline ml-0.5">(Clear)</span>
             </button>
           )}
 
           {/* FastAPI Backend Status */}
           <button
             onClick={() => checkBackendConnection()}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] border transition-all ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-all ${
               backendStatus === 'connected'
-                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                : backendStatus === 'checking'
-                ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30'
-                : 'bg-slate-800 text-slate-400 border-slate-700'
+                ? 'bg-sage-light text-sage border-sage-border'
+                : 'bg-surface-ground text-content-secondary border-surface-border hover:bg-gray-100'
             }`}
-            title={`FastAPI Backend: ${backendStatus.toUpperCase()} (Click to refresh probe)`}
+            title="Click to probe FastAPI backend"
           >
-            <Server className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">FastAPI:</span>
+            <Server className="w-3.5 h-3.5 text-current" />
+            <span className="hidden sm:inline">API:</span>
             <span className="font-semibold capitalize">
-              {backendStatus === 'connected' ? 'Online' : backendStatus === 'checking' ? 'Probing' : 'Standalone'}
+              {backendStatus === 'connected' ? 'Online' : 'Standalone'}
             </span>
           </button>
         </div>
