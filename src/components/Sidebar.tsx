@@ -1,3 +1,4 @@
+
 import React from 'react';
 import { NavLink } from 'react-router-dom';
 import {
@@ -17,7 +18,10 @@ interface SidebarProps {
   onCloseMobile?: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) => {
+export const Sidebar: React.FC<SidebarProps> = ({
+  mobileOpen,
+  onCloseMobile,
+}) => {
   const { intersection, activityLogs } = useTraffic();
 
   const links = [
@@ -31,7 +35,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
       to: '/map',
       label: 'Corridor Network',
       icon: MapPin,
-      badge: '4-Way',
+      badge: '3 Nodes',
     },
     {
       to: '/comparison',
@@ -41,7 +45,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
     },
     {
       to: '/optimizer',
-      label: 'Optimizer Logs',
+      label: 'Rule Engine & Logs',
       icon: Cpu,
       badge: activityLogs.length > 0 ? `${activityLogs.length}` : null,
     },
@@ -53,30 +57,48 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
     },
     {
       to: '/settings',
-      label: 'Settings',
+      label: 'Configuration',
       icon: Sliders,
       badge: null,
     },
   ];
 
-  const congestionColorMap: Record<string, { bg: string; text: string }> = {
-    LOW: { bg: 'bg-traffic-green-light', text: 'text-[#3E744E]' },
-    MODERATE: { bg: 'bg-traffic-yellow-light', text: 'text-[#9A7025]' },
-    HIGH: { bg: 'bg-[#FEF2E8]', text: 'text-[#C86A2E]' },
-    CRITICAL: { bg: 'bg-traffic-red-light', text: 'text-[#A8453B]' },
+  const congestionColorMap: Record<
+    string,
+    { bg: string; text: string }
+  > = {
+    LOW: {
+      bg: 'bg-traffic-green-light',
+      text: 'text-[#3E744E]',
+    },
+    MODERATE: {
+      bg: 'bg-traffic-yellow-light',
+      text: 'text-[#9A7025]',
+    },
+    HIGH: {
+      bg: 'bg-[#FEF2E8]',
+      text: 'text-[#C86A2E]',
+    },
+    CRITICAL: {
+      bg: 'bg-traffic-red-light',
+      text: 'text-[#A8453B]',
+    },
   };
 
-  const currentCongestion = congestionColorMap[intersection.overallCongestion] || congestionColorMap.LOW;
+  const currentCongestion =
+    congestionColorMap[intersection.overallCongestion] ||
+    congestionColorMap.LOW;
 
   const sidebarContent = (
     <div className="flex flex-col justify-between h-full p-4">
       <div className="space-y-6">
-        {/* Navigation Label */}
+        {/* Navigation */}
         <div>
           <div className="flex items-center justify-between px-3 mb-2">
             <span className="text-[11px] font-bold tracking-wider text-content-muted uppercase">
               Operations
             </span>
+
             {mobileOpen && (
               <button
                 onClick={onCloseMobile}
@@ -91,16 +113,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           <nav className="space-y-1">
             {links.map((link) => {
               const Icon = link.icon;
+
               return (
                 <NavLink
                   key={link.to}
                   to={link.to}
                   onClick={onCloseMobile}
                   className={({ isActive }) =>
-                    `flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
-                      isActive
-                        ? 'bg-sage-light text-sage border border-sage-border shadow-xs'
-                        : 'text-content-secondary hover:text-content-primary hover:bg-[#F7F7F2]'
+                    `flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${isActive
+                      ? 'bg-sage-light text-sage border border-sage-border shadow-xs'
+                      : 'text-content-secondary hover:text-content-primary hover:bg-[#F7F7F2]'
                     }`
                   }
                 >
@@ -108,6 +130,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
                     <Icon className="w-4 h-4 shrink-0" />
                     <span>{link.label}</span>
                   </div>
+
                   {link.badge && (
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-content-secondary border border-surface-border">
                       {link.badge}
@@ -119,19 +142,23 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           </nav>
         </div>
 
-        {/* Live Intersection Card in Sidebar */}
+        {/* Live Intersection Status */}
         <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-2.5 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[10.5px] font-bold text-content-secondary uppercase tracking-wider">
               Primary Node
             </span>
+
             <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sage-light text-sage border border-sage-border">
               <span className="w-1.5 h-1.5 rounded-full bg-sage" />
               Live Synced
             </span>
           </div>
 
-          <div className="text-xs font-bold text-content-primary truncate" title={intersection.name}>
+          <div
+            className="text-xs font-bold text-content-primary truncate"
+            title={intersection.name}
+          >
             {intersection.name}
           </div>
 
@@ -141,13 +168,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
                 <Users className="w-2.5 h-2.5" />
                 <span>Queued</span>
               </div>
+
               <div className="text-sm font-bold text-content-primary mt-0.5 font-mono">
                 {intersection.totalVehiclesQueued}{' '}
-                <span className="text-[10px] font-normal text-content-muted">veh</span>
+                <span className="text-[10px] font-normal text-content-muted">
+                  veh
+                </span>
               </div>
             </div>
+
             <div className="p-2 rounded-lg bg-white border border-surface-border">
               <div className="text-content-muted text-[10px]">Served</div>
+
               <div className="text-sm font-bold text-sage mt-0.5 font-mono">
                 {intersection.totalVehiclesServed}
               </div>
@@ -156,6 +188,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
 
           <div className="p-2 rounded-lg bg-white border border-surface-border flex items-center justify-between text-[11px]">
             <span className="text-content-secondary">Congestion:</span>
+
             <span
               className={`font-bold px-2 py-0.5 rounded text-[10px] ${currentCongestion.bg} ${currentCongestion.text}`}
             >
@@ -165,14 +198,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
         </div>
       </div>
 
-      {/* Disclaimers & Integrity Footnote */}
+      {/* Architecture Footnote */}
       <div className="p-3 rounded-xl bg-surface-ground border border-surface-border text-[11px] text-content-secondary space-y-1">
         <div className="flex items-center gap-1.5 text-content-primary font-semibold text-[11px]">
           <ShieldCheck className="w-3.5 h-3.5 text-sage" />
           <span>Rule-Based Heuristic</span>
         </div>
+
         <p className="text-[10.5px] text-content-muted leading-relaxed">
-          Webster delay minimization & anti-starvation protocol. Deterministic non-ML architecture.
+          Webster delay minimization & anti-starvation protocol.
+          Deterministic non-ML architecture.
         </p>
       </div>
     </div>
@@ -185,13 +220,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
         {sidebarContent}
       </aside>
 
-      {/* Mobile Drawer Overlay */}
+      {/* Mobile Drawer */}
       {mobileOpen && (
         <div className="lg:hidden fixed inset-0 z-50 flex">
           <div
             className="fixed inset-0 bg-black/25 backdrop-blur-xs transition-opacity"
             onClick={onCloseMobile}
           />
+
           <div className="relative w-72 max-w-[85vw] bg-white h-full shadow-dropdown z-10 flex flex-col">
             {sidebarContent}
           </div>

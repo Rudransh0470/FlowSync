@@ -1,19 +1,30 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { CorridorCoordinator } from '../engine/corridorCoordinator';
 import { TrafficSimulationEngine } from '../engine/trafficEngine';
 import { backendClient } from '../services/backendClient';
 import {
   AIActivityLogEntry,
+  BenchmarkConfigSpec,
+  BenchmarkSuiteResult,
+  CongestionForecast,
   ControlMode,
+  CorridorState,
   Direction,
   DualComparisonState,
+  GreenWaveConfig,
+  HistoricalAnalyticsSnapshot,
+  HistoricalQueryFilter,
+  InteriorDemandMode,
   IntersectionData,
+  OperatorEmergencyDispatchResult,
+  OperatorEmergencyRequestInput,
   OptimizationDecision,
-  SignalState,
+  OptimizationStrategy,
   SimulationConfig,
 } from '../types/traffic';
 
 export interface TrafficContextType {
-  // State
+  // Single-Intersection State (Phase 1 compatibility preserved)
   intersection: IntersectionData;
   simulationSecond: number;
   isRunning: boolean;
@@ -26,8 +37,16 @@ export interface TrafficContextType {
   controlMode: ControlMode;
   useBackendOptimizer: boolean;
   activeOptimizerSource: 'local' | 'backend';
+  primaryForecast: CongestionForecast | null;
 
-  // Actions
+  // Multi-Intersection Corridor State (Phase 2 & Stage 4 Strategy Authority)
+  corridorState: CorridorState;
+  selectedCorridorNodeId: string;
+  greenWaveActiveTicks: number;
+  globalStrategy: OptimizationStrategy;
+  nodeStrategies: Record<string, OptimizationStrategy>;
+
+  // Single-Intersection & Global Actions
   startSimulation: () => void;
   pauseSimulation: () => void;
   resetSimulation: () => void;
@@ -41,15 +60,31 @@ export interface TrafficContextType {
   forceTransitionToPhase: (phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
   checkBackendConnection: () => Promise<boolean>;
   setUseBackendOptimizer: (enabled: boolean) => void;
+
+  // Multi-Intersection Corridor Actions (Phase 2 & Stage 4 Strategy Authority)
+  setSelectedCorridorNodeId: (intersectionId: string) => void;
+  setGlobalStrategy: (strategy: OptimizationStrategy) => void;
+  setNodeStrategy: (intersectionId: string, strategy: OptimizationStrategy) => void;
+  setGreenWaveEnabled: (enabled: boolean) => void;
+  updateGreenWaveConfig: (patch: Partial<GreenWaveConfig>) => void;
+  setInteriorDemandPolicy: (mode: InteriorDemandMode, customScale?: number) => void;
+  triggerCorridorEmergency: (intersectionId: string, direction: Direction) => void;
+  clearCorridorEmergency: (intersectionId: string) => void;
+  forceCorridorNodeTransition: (intersectionId: string, phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
+  submitOperatorEmergencyRequest: (input: OperatorEmergencyRequestInput) => OperatorEmergencyDispatchResult;
+  queryHistoricalAnalytics: (filter?: HistoricalQueryFilter) => HistoricalAnalyticsSnapshot;
+  runMatchedPerformanceBenchmark: (config?: Partial<BenchmarkConfigSpec>) => BenchmarkSuiteResult;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
 
 export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const engineRef = useRef<TrafficSimulationEngine>(new TrafficSimulationEngine());
+  const corridorRef = useRef<CorridorCoordinator>(new CorridorCoordinator());
   const engine = engineRef.current;
+  const corridor = corridorRef.current;
 
-  // React state mirrors
+  // Single-Intersection React state mirrors
   const [intersection, setIntersection] = useState<IntersectionData>(() => ({ ...engine.intersection }));
   const [simulationSecond, setSimulationSecond] = useState<number>(0);
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -64,11 +99,22 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [controlMode, setControlModeState] = useState<ControlMode>('adaptive');
   const [useBackendOptimizer, setUseBackendOptimizerState] = useState<boolean>(() => engine.useBackendOptimizer);
   const [activeOptimizerSource, setActiveOptimizerSource] = useState<'local' | 'backend'>(() => engine.activeOptimizerSource);
+  const [primaryForecast, setPrimaryForecast] = useState<CongestionForecast | null>(() => engine.getForecast());
 
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
+  // Corridor React state mirrors
+  const [corridorState, setCorridorState] = useState<CorridorState>(() => corridor.getCorridorState());
+  const [selectedCorridorNodeId, setSelectedCorridorNodeIdState] = useState<string>('int-02');
+  const [greenWaveActiveTicks, setGreenWaveActiveTicks] = useState<number>(0);
+  const [globalStrategy, setGlobalStrategyState] = useState<OptimizationStrategy>(() => corridor.getStrategy());
+  const [nodeStrategies, setNodeStrategiesState] = useState<Record<string, OptimizationStrategy>>(() =>
+    corridor.getCorridorStrategies()
+  );
 
-  // Sync state helper
-  const syncStateFromEngine = () => {
+  // Single authoritative simulation timer loop
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Sync state helper from both engines cleanly
+  const syncStateFromEngines = (ticked: boolean = false) => {
     setIntersection({
       ...engine.intersection,
       approaches: {
@@ -83,15 +129,29 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOptimizationHistory([...engine.optimizationHistory]);
     setComparisonData(engine.getComparisonMetrics());
     setActiveOptimizerSource(engine.activeOptimizerSource);
+    setPrimaryForecast(engine.getForecast());
+
+    const nextCorridor = corridor.getCorridorState();
+    setCorridorState(nextCorridor);
+    setGlobalStrategyState(corridor.getStrategy());
+    setNodeStrategiesState(corridor.getCorridorStrategies());
+    if (ticked && nextCorridor.greenWaveEnabled && nextCorridor.coordinatedNodes.length > 0) {
+      setGreenWaveActiveTicks((prev) => prev + 1);
+    }
+  };
+
+  const advanceSimulationTick = () => {
+    engine.step();
+    corridor.step();
+    syncStateFromEngines(true);
   };
 
   // Step engine once
   const stepSimulationOnce = () => {
-    engine.step();
-    syncStateFromEngine();
+    advanceSimulationTick();
   };
 
-  // Start loop
+  // Start authoritative clock loop
   const startSimulation = () => {
     if (intervalRef.current) clearInterval(intervalRef.current);
     engine.isRunning = true;
@@ -99,15 +159,14 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const ms = Math.max(200, Math.round(1000 / simulationSpeed));
     intervalRef.current = setInterval(() => {
-      engine.step();
-      syncStateFromEngine();
+      advanceSimulationTick();
     }, ms);
 
     engine.logActivity('SIMULATION_EVENT', 'Simulation Started', 'Real-time vehicle generation and signal control loop running.', {}, 'info');
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
-  // Pause loop
+  // Pause clock loop
   const pauseSimulation = () => {
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
@@ -116,41 +175,46 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     engine.isRunning = false;
     setIsRunning(false);
     engine.logActivity('SIMULATION_EVENT', 'Simulation Paused', 'Simulation clock suspended.', {}, 'info');
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
-  // Reset
+  // Reset both single-intersection engine & corridor coordinator consistently
   const resetSimulation = () => {
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
     engine.reset();
+    corridor.reset();
+    setGreenWaveActiveTicks(0);
     setIsRunning(false);
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
-  // Speed adjust
+  // Speed adjust on the single authoritative interval
   const setSimulationSpeed = (speed: 1 | 2 | 5) => {
     setSimulationSpeedState(speed);
     engine.config.simulationSpeed = speed;
+    corridor.updateConfig({ simulationSpeed: speed });
     setConfig({ ...engine.config });
 
     if (isRunning) {
       if (intervalRef.current) clearInterval(intervalRef.current);
       const ms = Math.max(200, Math.round(1000 / speed));
       intervalRef.current = setInterval(() => {
-        engine.step();
-        syncStateFromEngine();
+        advanceSimulationTick();
       }, ms);
     }
+    syncStateFromEngines(false);
   };
 
-  // Update Config
+  // Update Config across single-intersection and corridor controllers
   const updateConfig = (patch: Partial<SimulationConfig>) => {
     engine.config = { ...engine.config, ...patch };
+    corridor.updateConfig(patch);
     setConfig({ ...engine.config });
     engine.logActivity('SIMULATION_EVENT', 'Configuration Updated', 'Simulation control parameters adjusted.', patch, 'info');
+    syncStateFromEngines(false);
   };
 
   const setArrivalRateLevel = (level: SimulationConfig['arrivalRateLevel']) => {
@@ -159,35 +223,23 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const triggerEmergency = (direction: Direction) => {
     engine.triggerEmergency(direction);
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
   const clearEmergency = () => {
     engine.clearEmergency();
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
   const setControlMode = (mode: ControlMode) => {
     setControlModeState(mode);
     engine.logActivity('SIMULATION_EVENT', `Control Mode Changed to ${mode.toUpperCase()}`, `Signal controller operating in ${mode} mode.`, {}, 'info');
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
   const forceTransitionToPhase = (phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => {
-    if (phase === 'NORTH_SOUTH_GREEN' && engine.intersection.currentPhase === 'EAST_WEST_GREEN') {
-      engine.intersection.currentPhase = 'EAST_WEST_YELLOW';
-      engine.intersection.phaseTimeElapsed = 0;
-      engine.intersection.phaseTimeTotal = engine.config.yellowTime;
-      engine.intersection.targetPhase = 'NORTH_SOUTH_GREEN';
-      engine.intersection.activeClearance = true;
-    } else if (phase === 'EAST_WEST_GREEN' && engine.intersection.currentPhase === 'NORTH_SOUTH_GREEN') {
-      engine.intersection.currentPhase = 'NORTH_SOUTH_YELLOW';
-      engine.intersection.phaseTimeElapsed = 0;
-      engine.intersection.phaseTimeTotal = engine.config.yellowTime;
-      engine.intersection.targetPhase = 'EAST_WEST_GREEN';
-      engine.intersection.activeClearance = true;
-    }
-    syncStateFromEngine();
+    engine.getPrimaryController().requestPhaseTransition(phase);
+    syncStateFromEngines(false);
   };
 
   const checkBackendConnection = async (): Promise<boolean> => {
@@ -197,7 +249,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!alive && engine.activeOptimizerSource === 'backend') {
       engine.activeOptimizerSource = 'local';
     }
-    syncStateFromEngine();
+    corridor.syncBackendConnectivity(alive);
+    syncStateFromEngines(false);
     return alive;
   };
 
@@ -206,6 +259,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (!enabled) {
       engine.activeOptimizerSource = 'local';
     }
+    corridor.setUseBackendOptimizer(enabled);
     setUseBackendOptimizerState(enabled);
     setActiveOptimizerSource(engine.activeOptimizerSource);
     engine.logActivity(
@@ -217,16 +271,97 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
       {},
       'info'
     );
-    syncStateFromEngine();
+    syncStateFromEngines(false);
   };
 
-  // Initial backend check and initial tick
+  // Multi-Intersection Corridor Actions
+  const setSelectedCorridorNodeId = (intersectionId: string) => {
+    if (corridor.getIntersectionIds().includes(intersectionId)) {
+      setSelectedCorridorNodeIdState(intersectionId);
+    }
+  };
+
+  const setGlobalStrategy = (strategy: OptimizationStrategy) => {
+    engine.setStrategy(strategy);
+    corridor.setStrategy(strategy);
+    syncStateFromEngines(false);
+  };
+
+  const setNodeStrategy = (intersectionId: string, strategy: OptimizationStrategy) => {
+    const updated = corridor.setNodeStrategy(intersectionId, strategy);
+    if (updated) {
+      syncStateFromEngines(false);
+    }
+  };
+
+  const setGreenWaveEnabled = (enabled: boolean) => {
+    corridor.setGreenWaveEnabled(enabled);
+    if (!enabled) {
+      setGreenWaveActiveTicks(0);
+    }
+    syncStateFromEngines(false);
+  };
+
+  const updateGreenWaveConfig = (patch: Partial<GreenWaveConfig>) => {
+    corridor.updateGreenWaveConfig(patch);
+    syncStateFromEngines(false);
+  };
+
+  const setInteriorDemandPolicy = (mode: InteriorDemandMode, customScale?: number) => {
+    corridor.setInteriorDemandPolicy(mode, customScale);
+    syncStateFromEngines(false);
+  };
+
+  const triggerCorridorEmergency = (intersectionId: string, direction: Direction) => {
+    corridor.triggerEmergency(intersectionId, direction);
+    syncStateFromEngines(false);
+  };
+
+  const clearCorridorEmergency = (intersectionId: string) => {
+    corridor.clearEmergency(intersectionId);
+    syncStateFromEngines(false);
+  };
+
+  const forceCorridorNodeTransition = (
+    intersectionId: string,
+    phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN'
+  ) => {
+    corridor.getController(intersectionId)?.requestPhaseTransition(phase);
+    syncStateFromEngines(false);
+  };
+
+  const submitOperatorEmergencyRequest = (
+    input: OperatorEmergencyRequestInput
+  ): OperatorEmergencyDispatchResult => {
+    const result = corridor.submitOperatorEmergencyRequest(input);
+    syncStateFromEngines(false);
+    return result;
+  };
+
+  const queryHistoricalAnalytics = (
+    filter?: HistoricalQueryFilter
+  ): HistoricalAnalyticsSnapshot => {
+    return corridor.queryHistoricalAnalytics(filter);
+  };
+
+  const runMatchedPerformanceBenchmark = (
+    benchConfig?: Partial<BenchmarkConfigSpec>
+  ): BenchmarkSuiteResult => {
+    const result = corridor.runMatchedPerformanceBenchmark(benchConfig);
+    syncStateFromEngines(false);
+    return result;
+  };
+
+  // Initial backend check and state sync + clean timer teardown
   useEffect(() => {
     checkBackendConnection();
-    syncStateFromEngine();
+    syncStateFromEngines(false);
 
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
     };
   }, []);
 
@@ -245,6 +380,12 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         controlMode,
         useBackendOptimizer,
         activeOptimizerSource,
+        primaryForecast,
+        corridorState,
+        selectedCorridorNodeId,
+        greenWaveActiveTicks,
+        globalStrategy,
+        nodeStrategies,
         startSimulation,
         pauseSimulation,
         resetSimulation,
@@ -258,6 +399,18 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         forceTransitionToPhase,
         checkBackendConnection,
         setUseBackendOptimizer,
+        setSelectedCorridorNodeId,
+        setGlobalStrategy,
+        setNodeStrategy,
+        setGreenWaveEnabled,
+        updateGreenWaveConfig,
+        setInteriorDemandPolicy,
+        triggerCorridorEmergency,
+        clearCorridorEmergency,
+        forceCorridorNodeTransition,
+        submitOperatorEmergencyRequest,
+        queryHistoricalAnalytics,
+        runMatchedPerformanceBenchmark,
       }}
     >
       {children}

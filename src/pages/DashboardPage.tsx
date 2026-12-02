@@ -13,6 +13,7 @@ import {
 import { DirectionCard } from '../components/intersection/DirectionCard';
 import { IntersectionCanvas } from '../components/intersection/IntersectionCanvas';
 import { SignalStatusPanel } from '../components/intersection/SignalStatusPanel';
+import { StrategySelectorPanel } from '../components/corridor/StrategySelectorPanel';
 import { useTraffic } from '../context/TrafficContext';
 
 export const DashboardPage: React.FC = () => {
@@ -124,6 +125,7 @@ export const DashboardPage: React.FC = () => {
 
         <div>
           <SignalStatusPanel />
+          <StrategySelectorPanel variant="compact" />
         </div>
       </div>
 

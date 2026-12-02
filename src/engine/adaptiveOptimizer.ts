@@ -6,6 +6,7 @@ import {
   SignalState,
   SimulationConfig,
 } from '../types/traffic';
+import { hashSeededUnit } from './seededRandom';
 
 export interface OptimizerInputs {
   approaches: Record<Direction, DirectionMetrics>;
@@ -79,12 +80,12 @@ export function runAdaptiveOptimization(inputs: OptimizerInputs): OptimizationDe
     if (emergencyDirection === 'north' || emergencyDirection === 'south') {
       selectedPhase = 'NORTH_SOUTH';
       targetState = 'NORTH_SOUTH_GREEN';
-      recommendedGreenDuration = Math.min(config.maxGreenTime, 45);
+      recommendedGreenDuration = Math.max(config.minGreenTime, Math.min(config.maxGreenTime, 45));
       reason = `EMERGENCY PREEMPTION: Priority vehicle detected on ${emergencyDirection.toUpperCase()} approach. Forcing clearance for North-South corridor.`;
     } else {
       selectedPhase = 'EAST_WEST';
       targetState = 'EAST_WEST_GREEN';
-      recommendedGreenDuration = Math.min(config.maxGreenTime, 45);
+      recommendedGreenDuration = Math.max(config.minGreenTime, Math.min(config.maxGreenTime, 45));
       reason = `EMERGENCY PREEMPTION: Priority vehicle detected on ${emergencyDirection.toUpperCase()} approach. Forcing clearance for East-West corridor.`;
     }
   }
@@ -164,8 +165,12 @@ export function runAdaptiveOptimization(inputs: OptimizerInputs): OptimizationDe
     }
   }
 
+  const deterministicSuffix = Math.floor(
+    hashSeededUnit(1337, nsVehicles, ewVehicles, nsMaxWaitTime, ewMaxWaitTime, currentPhase, phaseElapsed) * 1e6
+  ).toString(36);
+
   return {
-    id: `opt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    id: `opt-${deterministicSuffix}`,
     timestamp: new Date().toLocaleTimeString(),
     selectedPhase,
     targetState,

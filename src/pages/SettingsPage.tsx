@@ -54,17 +54,22 @@ export const SettingsPage: React.FC = () => {
           <div className="space-y-2 p-4 rounded-xl bg-surface-ground border border-surface-border">
             <div className="flex justify-between text-xs">
               <span className="font-bold text-content-primary">Minimum Green Time</span>
-              <span className="font-mono text-sage font-bold">{config.minGreenTime} seconds</span>
+              <span className="font-mono text-sage font-bold">
+                {config.minGreenTime} seconds
+              </span>
             </div>
             <p className="text-[11px] text-content-secondary">
               Guarantees vehicles that receive green have sufficient time to accelerate and clear the stop line.
             </p>
             <input
               type="range"
+              aria-label="Minimum Green Time"
               min="5"
               max="25"
               value={config.minGreenTime}
-              onChange={(e) => updateConfig({ minGreenTime: Number(e.target.value) })}
+              onChange={(e) =>
+                updateConfig({ minGreenTime: Number(e.target.value) })
+              }
               className="w-full accent-sage cursor-pointer"
             />
           </div>
@@ -73,17 +78,22 @@ export const SettingsPage: React.FC = () => {
           <div className="space-y-2 p-4 rounded-xl bg-surface-ground border border-surface-border">
             <div className="flex justify-between text-xs">
               <span className="font-bold text-content-primary">Maximum Green Time</span>
-              <span className="font-mono text-sage font-bold">{config.maxGreenTime} seconds</span>
+              <span className="font-mono text-sage font-bold">
+                {config.maxGreenTime} seconds
+              </span>
             </div>
             <p className="text-[11px] text-content-secondary">
               Upper bound preventing heavy corridor queues from monopolizing the green signal indefinitely.
             </p>
             <input
               type="range"
+              aria-label="Maximum Green Time"
               min="25"
               max="90"
               value={config.maxGreenTime}
-              onChange={(e) => updateConfig({ maxGreenTime: Number(e.target.value) })}
+              onChange={(e) =>
+                updateConfig({ maxGreenTime: Number(e.target.value) })
+              }
               className="w-full accent-sage cursor-pointer"
             />
           </div>
@@ -92,17 +102,22 @@ export const SettingsPage: React.FC = () => {
           <div className="space-y-2 p-4 rounded-xl bg-surface-ground border border-surface-border">
             <div className="flex justify-between text-xs">
               <span className="font-bold text-content-primary">Yellow Clearance Time</span>
-              <span className="font-mono text-amber-dark font-bold">{config.yellowTime} seconds</span>
+              <span className="font-mono text-amber-dark font-bold">
+                {config.yellowTime} seconds
+              </span>
             </div>
             <p className="text-[11px] text-content-secondary">
               Mandatory clearance duration before red signal. Complies with standard deceleration curves.
             </p>
             <input
               type="range"
+              aria-label="Yellow Clearance Time"
               min="3"
               max="6"
               value={config.yellowTime}
-              onChange={(e) => updateConfig({ yellowTime: Number(e.target.value) })}
+              onChange={(e) =>
+                updateConfig({ yellowTime: Number(e.target.value) })
+              }
               className="w-full accent-amber cursor-pointer"
             />
           </div>
@@ -111,17 +126,22 @@ export const SettingsPage: React.FC = () => {
           <div className="space-y-2 p-4 rounded-xl bg-surface-ground border border-surface-border">
             <div className="flex justify-between text-xs">
               <span className="font-bold text-content-primary">All-Red Clearance Interval</span>
-              <span className="font-mono text-traffic-red font-bold">{config.allRedTime} seconds</span>
+              <span className="font-mono text-traffic-red font-bold">
+                {config.allRedTime} seconds
+              </span>
             </div>
             <p className="text-[11px] text-content-secondary">
               Complete intersection lockout where all 4 directions display RED to clear trailing vehicles before switch.
             </p>
             <input
               type="range"
+              aria-label="All-Red Clearance Interval"
               min="1"
               max="5"
               value={config.allRedTime}
-              onChange={(e) => updateConfig({ allRedTime: Number(e.target.value) })}
+              onChange={(e) =>
+                updateConfig({ allRedTime: Number(e.target.value) })
+              }
               className="w-full accent-traffic-red cursor-pointer"
             />
           </div>
@@ -129,18 +149,25 @@ export const SettingsPage: React.FC = () => {
           {/* Anti-Starvation Threshold */}
           <div className="space-y-2 p-4 rounded-xl bg-surface-ground border border-surface-border md:col-span-2">
             <div className="flex justify-between text-xs">
-              <span className="font-bold text-content-primary">Anti-Starvation Wait Threshold</span>
-              <span className="font-mono text-sage font-bold">{config.starvationThreshold} seconds</span>
+              <span className="font-bold text-content-primary">
+                Anti-Starvation Wait Threshold
+              </span>
+              <span className="font-mono text-sage font-bold">
+                {config.starvationThreshold} seconds
+              </span>
             </div>
             <p className="text-[11px] text-content-secondary">
               When any approach's oldest waiting vehicle exceeds this duration, priority is granted regardless of opposing volume.
             </p>
             <input
               type="range"
+              aria-label="Anti-Starvation Wait Threshold"
               min="20"
               max="90"
               value={config.starvationThreshold}
-              onChange={(e) => updateConfig({ starvationThreshold: Number(e.target.value) })}
+              onChange={(e) =>
+                updateConfig({ starvationThreshold: Number(e.target.value) })
+              }
               className="w-full accent-sage cursor-pointer"
             />
           </div>
@@ -170,8 +197,10 @@ export const SettingsPage: React.FC = () => {
             <div>
               <div className="text-xs font-bold text-content-primary flex items-center gap-2 flex-wrap">
                 <span>Backend Optimization Dispatch</span>
+
                 <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${!useBackendOptimizer
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                    !useBackendOptimizer
                       ? 'bg-white text-content-secondary border-surface-border'
                       : backendStatus === 'offline'
                         ? 'bg-amber-50 text-amber-700 border-amber-200'
@@ -180,7 +209,7 @@ export const SettingsPage: React.FC = () => {
                           : activeOptimizerSource === 'backend'
                             ? 'bg-sage-light text-sage border-sage-border'
                             : 'bg-white text-content-secondary border-surface-border'
-                    }`}
+                  }`}
                 >
                   {!useBackendOptimizer
                     ? 'Local Optimizer Active'
@@ -203,10 +232,15 @@ export const SettingsPage: React.FC = () => {
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
               <input
                 type="checkbox"
+                aria-label="Toggle Backend Optimization Dispatch"
                 checked={useBackendOptimizer}
-                onChange={(e) => setUseBackendOptimizer(e.target.checked)}
+                onChange={(e) =>
+                  setUseBackendOptimizer(e.target.checked)
+                }
                 className="sr-only peer"
               />
+
+              {/* Sage theme toggle */}
               <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sage"></div>
             </label>
           </div>
@@ -221,10 +255,11 @@ export const SettingsPage: React.FC = () => {
             <div className="text-[11px] text-content-secondary mt-0.5">
               Current Connection Status:{' '}
               <span
-                className={`font-semibold capitalize ${backendStatus === 'connected'
+                className={`font-semibold capitalize ${
+                  backendStatus === 'connected'
                     ? 'text-sage'
                     : 'text-content-secondary'
-                  }`}
+                }`}
               >
                 {backendStatus === 'connected'
                   ? 'Online (FastAPI Connected)'
@@ -234,10 +269,11 @@ export const SettingsPage: React.FC = () => {
           </div>
 
           <div
-            className={`px-3 py-1 rounded-full text-xs font-bold border ${backendStatus === 'connected'
+            className={`px-3 py-1 rounded-full text-xs font-bold border ${
+              backendStatus === 'connected'
                 ? 'bg-sage-light text-sage border-sage-border'
                 : 'bg-white text-content-secondary border-surface-border'
-              }`}
+            }`}
           >
             {backendStatus === 'connected' ? 'ONLINE' : 'STANDALONE MODE'}
           </div>
