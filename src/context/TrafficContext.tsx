@@ -24,6 +24,8 @@ export interface TrafficContextType {
   backendStatus: 'connected' | 'offline' | 'checking';
   simulationSpeed: 1 | 2 | 5;
   controlMode: ControlMode;
+  useBackendOptimizer: boolean;
+  activeOptimizerSource: 'local' | 'backend';
 
   // Actions
   startSimulation: () => void;
@@ -38,6 +40,7 @@ export interface TrafficContextType {
   setControlMode: (mode: ControlMode) => void;
   forceTransitionToPhase: (phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
   checkBackendConnection: () => Promise<boolean>;
+  setUseBackendOptimizer: (enabled: boolean) => void;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
@@ -59,6 +62,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [backendStatus, setBackendStatus] = useState<'connected' | 'offline' | 'checking'>('checking');
   const [simulationSpeed, setSimulationSpeedState] = useState<1 | 2 | 5>(1);
   const [controlMode, setControlModeState] = useState<ControlMode>('adaptive');
+  const [useBackendOptimizer, setUseBackendOptimizerState] = useState<boolean>(() => engine.useBackendOptimizer);
+  const [activeOptimizerSource, setActiveOptimizerSource] = useState<'local' | 'backend'>(() => engine.activeOptimizerSource);
 
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -77,6 +82,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActivityLogs([...engine.activityLogs]);
     setOptimizationHistory([...engine.optimizationHistory]);
     setComparisonData(engine.getComparisonMetrics());
+    setActiveOptimizerSource(engine.activeOptimizerSource);
   };
 
   // Step engine once
@@ -188,7 +194,30 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBackendStatus('checking');
     const alive = await backendClient.checkHealth();
     setBackendStatus(alive ? 'connected' : 'offline');
+    if (!alive && engine.activeOptimizerSource === 'backend') {
+      engine.activeOptimizerSource = 'local';
+    }
+    syncStateFromEngine();
     return alive;
+  };
+
+  const setUseBackendOptimizer = (enabled: boolean) => {
+    engine.useBackendOptimizer = enabled;
+    if (!enabled) {
+      engine.activeOptimizerSource = 'local';
+    }
+    setUseBackendOptimizerState(enabled);
+    setActiveOptimizerSource(engine.activeOptimizerSource);
+    engine.logActivity(
+      'SIMULATION_EVENT',
+      enabled ? 'Backend Optimizer Enabled' : 'Backend Optimizer Disabled',
+      enabled
+        ? 'Signal controller configured to prioritize FastAPI backend optimization recommendations.'
+        : 'Signal controller locked to in-browser local adaptive optimization engine.',
+      {},
+      'info'
+    );
+    syncStateFromEngine();
   };
 
   // Initial backend check and initial tick
@@ -214,6 +243,8 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         backendStatus,
         simulationSpeed,
         controlMode,
+        useBackendOptimizer,
+        activeOptimizerSource,
         startSimulation,
         pauseSimulation,
         resetSimulation,
@@ -226,6 +257,7 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setControlMode,
         forceTransitionToPhase,
         checkBackendConnection,
+        setUseBackendOptimizer,
       }}
     >
       {children}

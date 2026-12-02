@@ -1,15 +1,24 @@
+
 import React from 'react';
 import {
   Clock,
   RefreshCw,
   RotateCcw,
   Server,
-  Sliders,
 } from 'lucide-react';
 import { useTraffic } from '../context/TrafficContext';
 
 export const SettingsPage: React.FC = () => {
-  const { config, updateConfig, backendStatus, checkBackendConnection, resetSimulation } = useTraffic();
+  const {
+    config,
+    updateConfig,
+    backendStatus,
+    checkBackendConnection,
+    resetSimulation,
+    useBackendOptimizer,
+    setUseBackendOptimizer,
+    activeOptimizerSource,
+  } = useTraffic();
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -155,27 +164,80 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
 
-        <div className="p-4 rounded-xl bg-surface-ground border border-surface-border flex items-center justify-between">
+        {/* Backend Optimizer Source & Toggle Control */}
+        <div className="p-4 rounded-xl bg-surface-ground border border-surface-border space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold text-content-primary flex items-center gap-2 flex-wrap">
+                <span>Backend Optimization Dispatch</span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${!useBackendOptimizer
+                      ? 'bg-white text-content-secondary border-surface-border'
+                      : backendStatus === 'offline'
+                        ? 'bg-amber-50 text-amber-700 border-amber-200'
+                        : backendStatus === 'checking'
+                          ? 'bg-sky-50 text-sky-700 border-sky-200'
+                          : activeOptimizerSource === 'backend'
+                            ? 'bg-sage-light text-sage border-sage-border'
+                            : 'bg-white text-content-secondary border-surface-border'
+                    }`}
+                >
+                  {!useBackendOptimizer
+                    ? 'Local Optimizer Active'
+                    : backendStatus === 'offline'
+                      ? 'Backend Unavailable (Fallback Active)'
+                      : backendStatus === 'checking'
+                        ? 'Probing Backend...'
+                        : activeOptimizerSource === 'backend'
+                          ? 'Backend Optimizer Active'
+                          : 'Local Optimizer Active (Synced)'}
+                </span>
+              </div>
+
+              <p className="text-[11px] text-content-secondary mt-1">
+                Delegate traffic signal optimization decisions to FastAPI
+                (POST /api/optimize) with non-blocking async telemetry and automatic local fallback.
+              </p>
+            </div>
+
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={useBackendOptimizer}
+                onChange={(e) => setUseBackendOptimizer(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sage"></div>
+            </label>
+          </div>
+        </div>
+
+        {/* Backend Connection Status */}
+        <div className="p-4 rounded-xl bg-surface-ground border border-surface-border flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="text-xs font-bold text-content-primary">Target Endpoint: http://127.0.0.1:8000</div>
+            <div className="text-xs font-bold text-content-primary">
+              Target Endpoint: http://127.0.0.1:8000
+            </div>
             <div className="text-[11px] text-content-secondary mt-0.5">
               Current Connection Status:{' '}
               <span
-                className={`font-semibold capitalize ${
-                  backendStatus === 'connected' ? 'text-sage' : 'text-content-secondary'
-                }`}
+                className={`font-semibold capitalize ${backendStatus === 'connected'
+                    ? 'text-sage'
+                    : 'text-content-secondary'
+                  }`}
               >
-                {backendStatus === 'connected' ? 'Online (FastAPI Connected)' : 'Offline (In-Browser Standalone Simulation Active)'}
+                {backendStatus === 'connected'
+                  ? 'Online (FastAPI Connected)'
+                  : 'Offline (In-Browser Standalone Simulation Active)'}
               </span>
             </div>
           </div>
 
           <div
-            className={`px-3 py-1 rounded-full text-xs font-bold border ${
-              backendStatus === 'connected'
+            className={`px-3 py-1 rounded-full text-xs font-bold border ${backendStatus === 'connected'
                 ? 'bg-sage-light text-sage border-sage-border'
                 : 'bg-white text-content-secondary border-surface-border'
-            }`}
+              }`}
           >
             {backendStatus === 'connected' ? 'ONLINE' : 'STANDALONE MODE'}
           </div>

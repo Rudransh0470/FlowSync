@@ -36,6 +36,8 @@ export const Navbar: React.FC<NavbarProps> = ({ onMobileMenuToggle, mobileMenuOp
     backendStatus,
     checkBackendConnection,
     clearEmergency,
+    useBackendOptimizer,
+    activeOptimizerSource,
   } = useTraffic();
 
   const phaseMeta: Record<string, { label: string; bg: string; text: string; dot: string; border: string }> = {
@@ -230,6 +232,36 @@ export const Navbar: React.FC<NavbarProps> = ({ onMobileMenuToggle, mobileMenuOp
               <span className="text-[10px] underline ml-0.5">(Clear)</span>
             </button>
           )}
+
+          {/* Active Optimizer Status Badge */}
+          <div
+            className={`hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] border font-medium transition-all ${
+              !useBackendOptimizer
+                ? 'bg-slate-800 text-slate-300 border-slate-700'
+                : backendStatus === 'offline'
+                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                : backendStatus === 'checking'
+                ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30'
+                : activeOptimizerSource === 'backend'
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                : 'bg-slate-800 text-slate-300 border-slate-700'
+            }`}
+            title="Active Traffic Optimizer Source"
+          >
+            <Zap className="w-3.5 h-3.5 text-current" />
+            <span className="hidden xl:inline">Optimizer:</span>
+            <span className="font-semibold">
+              {!useBackendOptimizer
+                ? 'Local Active'
+                : backendStatus === 'offline'
+                ? 'Fallback Active'
+                : backendStatus === 'checking'
+                ? 'Probing...'
+                : activeOptimizerSource === 'backend'
+                ? 'Backend Active'
+                : 'Local Active'}
+            </span>
+          </div>
 
           {/* FastAPI Backend Status */}
           <button
