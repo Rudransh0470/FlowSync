@@ -135,6 +135,12 @@ export class IntersectionController {
     east: [],
     west: [],
   };
+  private queueEntrySecondSum: Record<Direction, number> = {
+    north: 0,
+    south: 0,
+    east: 0,
+    west: 0,
+  };
   private totalWaitTimeServed: number = 0;
   private totalVehiclesServed: number = 0;
   private peakQueue: number = 0;
@@ -269,6 +275,7 @@ export class IntersectionController {
           originIntersectionId: this.id,
         };
         this.queues[dir].push({ ...record });
+        this.queueEntrySecondSum[dir] += record.entrySecond;
         this.fixedQueues[dir].push({ ...record });
       }
     });
@@ -845,6 +852,7 @@ export class IntersectionController {
         };
 
         this.queues[dir].push({ ...record });
+        this.queueEntrySecondSum[dir] += record.entrySecond;
         this.fixedQueues[dir].push({ ...record });
         this.trafficBreakdown.adaptive.localGenerated += 1;
         this.trafficBreakdown.fixed.localGenerated += 1;
@@ -1641,6 +1649,9 @@ export class IntersectionController {
 
         const departed = queue.shift();
         if (departed) {
+          if (mode === 'adaptive') {
+            this.queueEntrySecondSum[dir] -= departed.entrySecond;
+          }
           const waitTime = Math.max(1, this.simulationSecond - departed.entrySecond);
           onDepart(dir, waitTime);
           departedByDir[dir].push({ ...departed });
@@ -1704,13 +1715,17 @@ export class IntersectionController {
 
     vehicles.forEach((v) => {
       if (!v || !v.id) return;
+      const assignedEntrySecond = this.simulationSecond;
       targetQueue.push({
         ...v,
         direction,
-        entrySecond: this.simulationSecond,
+        entrySecond: assignedEntrySecond,
         originIntersectionId: v.originIntersectionId ?? this.id,
         corridorEntrySecond: v.corridorEntrySecond ?? v.entrySecond,
       });
+      if (mode === 'adaptive') {
+        this.queueEntrySecondSum[direction] += assignedEntrySecond;
+      }
       acceptedCount += 1;
     });
 
@@ -1755,6 +1770,24 @@ export class IntersectionController {
     return src.map((v) => ({ ...v }));
   }
 
+  /**
+   * Returns cloned queued emergency vehicle records in O(N_scan) without cloning ordinary queued vehicles,
+   * avoiding O(Q) per-tick object allocations during corridor emergency tracking under heavy queue buildup.
+   */
+  public getEmergencyQueueSnapshot(
+    direction: Direction,
+    mode: 'adaptive' | 'fixed' = 'adaptive'
+  ): InternalVehicleRecord[] {
+    const src = mode === 'adaptive' ? this.queues[direction] : this.fixedQueues[direction];
+    const emergency: InternalVehicleRecord[] = [];
+    for (let i = 0; i < src.length; i++) {
+      if (src[i].type === 'emergency') {
+        emergency.push({ ...src[i] });
+      }
+    }
+    return emergency;
+  }
+
   private updateApproachMetrics(): void {
     const directions: Direction[] = ['north', 'south', 'east', 'west'];
     let totalQueued = 0;
@@ -1774,9 +1807,7 @@ export class IntersectionController {
       let sumWait = 0;
       if (count > 0) {
         oldestWait = Math.max(0, this.simulationSecond - queue[0].entrySecond);
-        queue.forEach((v) => {
-          sumWait += Math.max(0, this.simulationSecond - v.entrySecond);
-        });
+        sumWait = Math.max(0, count * this.simulationSecond - this.queueEntrySecondSum[dir]);
       }
 
       const avgWait = count > 0 ? Math.round(sumWait / count) : 0;
@@ -2037,6 +2068,7 @@ export class IntersectionController {
     }
 
     this.queues = { north: [], south: [], east: [], west: [] };
+    this.queueEntrySecondSum = { north: 0, south: 0, east: 0, west: 0 };
     this.fixedQueues = { north: [], south: [], east: [], west: [] };
     this.fixedController.reset();
     this.arrivalGenerator = new DeterministicTrafficArrivals(this.arrivalSeed);

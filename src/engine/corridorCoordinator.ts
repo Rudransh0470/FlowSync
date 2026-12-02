@@ -738,7 +738,7 @@ export class CorridorCoordinator {
           queuesByIntersection.push({
             intersectionId: nodeId,
             direction: dir,
-            records: ctrl.getQueueSnapshot(dir, 'adaptive'),
+            records: ctrl.getEmergencyQueueSnapshot(dir, 'adaptive'),
             intendedNextIntersectionId: outLink ? outLink.config.toIntersectionId : null,
             linkId: outLink ? outLink.config.id : null,
           });
