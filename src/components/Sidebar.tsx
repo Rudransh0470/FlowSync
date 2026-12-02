@@ -1,20 +1,27 @@
+
 import React from 'react';
 import { NavLink } from 'react-router-dom';
 import {
-  BarChart3,
+  Cpu,
   GitCompare,
   Layers,
   MapPin,
-  Radio,
-  ScrollText,
-  Settings,
   ShieldCheck,
   Sliders,
-  Cpu,
+  Users,
+  X,
 } from 'lucide-react';
 import { useTraffic } from '../context/TrafficContext';
 
-export const Sidebar: React.FC = () => {
+interface SidebarProps {
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  mobileOpen,
+  onCloseMobile,
+}) => {
   const { intersection, activityLogs } = useTraffic();
 
   const links = [
@@ -56,35 +63,76 @@ export const Sidebar: React.FC = () => {
     },
   ];
 
-  return (
-    <aside className="w-64 shrink-0 bg-slate-900/60 border-r border-slate-800/80 p-4 flex flex-col justify-between hidden lg:flex">
+  const congestionColorMap: Record<
+    string,
+    { bg: string; text: string }
+  > = {
+    LOW: {
+      bg: 'bg-traffic-green-light',
+      text: 'text-[#3E744E]',
+    },
+    MODERATE: {
+      bg: 'bg-traffic-yellow-light',
+      text: 'text-[#9A7025]',
+    },
+    HIGH: {
+      bg: 'bg-[#FEF2E8]',
+      text: 'text-[#C86A2E]',
+    },
+    CRITICAL: {
+      bg: 'bg-traffic-red-light',
+      text: 'text-[#A8453B]',
+    },
+  };
+
+  const currentCongestion =
+    congestionColorMap[intersection.overallCongestion] ||
+    congestionColorMap.LOW;
+
+  const sidebarContent = (
+    <div className="flex flex-col justify-between h-full p-4">
       <div className="space-y-6">
-        {/* Navigation Section */}
+        {/* Navigation */}
         <div>
-          <div className="px-3 mb-2 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
-            Operations & Control
+          <div className="flex items-center justify-between px-3 mb-2">
+            <span className="text-[11px] font-bold tracking-wider text-content-muted uppercase">
+              Operations
+            </span>
+
+            {mobileOpen && (
+              <button
+                onClick={onCloseMobile}
+                className="lg:hidden p-1 rounded-md text-content-secondary hover:text-content-primary hover:bg-surface-ground"
+                aria-label="Close menu"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
+
           <nav className="space-y-1">
             {links.map((link) => {
               const Icon = link.icon;
+
               return (
                 <NavLink
                   key={link.to}
                   to={link.to}
+                  onClick={onCloseMobile}
                   className={({ isActive }) =>
-                    `flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${
-                      isActive
-                        ? 'bg-emerald-600/15 text-emerald-300 border border-emerald-500/30 shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                    `flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition-all ${isActive
+                      ? 'bg-sage-light text-sage border border-sage-border shadow-xs'
+                      : 'text-content-secondary hover:text-content-primary hover:bg-[#F7F7F2]'
                     }`
                   }
                 >
                   <div className="flex items-center gap-2.5">
-                    <Icon className="w-4 h-4" />
+                    <Icon className="w-4 h-4 shrink-0" />
                     <span>{link.label}</span>
                   </div>
+
                   {link.badge && (
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-content-secondary border border-surface-border">
                       {link.badge}
                     </span>
                   )}
@@ -94,47 +142,55 @@ export const Sidebar: React.FC = () => {
           </nav>
         </div>
 
-        {/* Intersection Status Widget */}
-        <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
+        {/* Live Intersection Status */}
+        <div className="p-3.5 rounded-xl bg-surface-ground border border-surface-border space-y-2.5 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wide">Intersection</span>
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Synced
+            <span className="text-[10.5px] font-bold text-content-secondary uppercase tracking-wider">
+              Primary Node
+            </span>
+
+            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sage-light text-sage border border-sage-border">
+              <span className="w-1.5 h-1.5 rounded-full bg-sage" />
+              Live Synced
             </span>
           </div>
 
-          <div className="text-xs font-semibold text-slate-200 truncate" title={intersection.name}>
+          <div
+            className="text-xs font-bold text-content-primary truncate"
+            title={intersection.name}
+          >
             {intersection.name}
           </div>
 
           <div className="grid grid-cols-2 gap-2 text-[11px]">
-            <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-              <div className="text-slate-400 text-[10px]">Total Queued</div>
-              <div className="text-sm font-bold text-white mt-0.5 font-mono">
-                {intersection.totalVehiclesQueued} <span className="text-[10px] font-normal text-slate-500">veh</span>
+            <div className="p-2 rounded-lg bg-white border border-surface-border">
+              <div className="text-content-muted text-[10px] flex items-center gap-1">
+                <Users className="w-2.5 h-2.5" />
+                <span>Queued</span>
+              </div>
+
+              <div className="text-sm font-bold text-content-primary mt-0.5 font-mono">
+                {intersection.totalVehiclesQueued}{' '}
+                <span className="text-[10px] font-normal text-content-muted">
+                  veh
+                </span>
               </div>
             </div>
-            <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-              <div className="text-slate-400 text-[10px]">Processed</div>
-              <div className="text-sm font-bold text-emerald-400 mt-0.5 font-mono">
+
+            <div className="p-2 rounded-lg bg-white border border-surface-border">
+              <div className="text-content-muted text-[10px]">Served</div>
+
+              <div className="text-sm font-bold text-sage mt-0.5 font-mono">
                 {intersection.totalVehiclesServed}
               </div>
             </div>
           </div>
 
-          <div className="p-2 rounded-lg bg-slate-900/60 border border-slate-800 flex items-center justify-between text-[11px]">
-            <span className="text-slate-400">Congestion:</span>
+          <div className="p-2 rounded-lg bg-white border border-surface-border flex items-center justify-between text-[11px]">
+            <span className="text-content-secondary">Congestion:</span>
+
             <span
-              className={`font-bold px-1.5 py-0.5 rounded text-[10px] ${
-                intersection.overallCongestion === 'CRITICAL'
-                  ? 'bg-rose-500/20 text-rose-400'
-                  : intersection.overallCongestion === 'HIGH'
-                  ? 'bg-orange-500/20 text-orange-400'
-                  : intersection.overallCongestion === 'MODERATE'
-                  ? 'bg-amber-500/20 text-amber-400'
-                  : 'bg-emerald-500/20 text-emerald-400'
-              }`}
+              className={`font-bold px-2 py-0.5 rounded text-[10px] ${currentCongestion.bg} ${currentCongestion.text}`}
             >
               {intersection.overallCongestion}
             </span>
@@ -142,16 +198,41 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* Disclaimers & Integrity Footnote */}
-      <div className="p-3 rounded-xl bg-slate-950/40 border border-slate-800/80 text-[10.5px] text-slate-500 space-y-1">
-        <div className="flex items-center gap-1.5 text-slate-400 font-semibold">
-          <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-          <span>Rule-Based Optimization</span>
+      {/* Architecture Footnote */}
+      <div className="p-3 rounded-xl bg-surface-ground border border-surface-border text-[11px] text-content-secondary space-y-1">
+        <div className="flex items-center gap-1.5 text-content-primary font-semibold text-[11px]">
+          <ShieldCheck className="w-3.5 h-3.5 text-sage" />
+          <span>Rule-Based Heuristic</span>
         </div>
-        <p className="leading-relaxed">
-          Deterministic queue-weighting heuristic. Zero neural networks or black-box ML models used.
+
+        <p className="text-[10.5px] text-content-muted leading-relaxed">
+          Webster delay minimization & anti-starvation protocol.
+          Deterministic non-ML architecture.
         </p>
       </div>
-    </aside>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Desktop Sidebar */}
+      <aside className="w-64 shrink-0 bg-white border-r border-surface-border hidden lg:block h-[calc(100vh-61px)] overflow-y-auto">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileOpen && (
+        <div className="lg:hidden fixed inset-0 z-50 flex">
+          <div
+            className="fixed inset-0 bg-black/25 backdrop-blur-xs transition-opacity"
+            onClick={onCloseMobile}
+          />
+
+          <div className="relative w-72 max-w-[85vw] bg-white h-full shadow-dropdown z-10 flex flex-col">
+            {sidebarContent}
+          </div>
+        </div>
+      )}
+    </>
   );
 };
