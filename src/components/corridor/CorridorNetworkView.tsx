@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useTraffic } from '../../context/TrafficContext';
 import { CorridorLinkState, CorridorTransitRecord, Direction, LightColor } from '../../types/traffic';
+import { StrategyStatusBadge } from './StrategyStatusBadge';
 
 const ROLE_LABELS: Record<string, string> = {
   'int-01': 'Upstream Node',
@@ -138,6 +139,8 @@ export const CorridorNetworkView: React.FC = () => {
     corridorState,
     selectedCorridorNodeId,
     setSelectedCorridorNodeId,
+    globalStrategy,
+    nodeStrategies,
     backendStatus,
     useBackendOptimizer,
     triggerCorridorEmergency,
@@ -343,6 +346,17 @@ export const CorridorNetworkView: React.FC = () => {
                     <div className="font-mono font-bold text-[#292E2A] mt-0.5">{maxWait}s</div>
                   </div>
                 </div>
+
+                {/* Strategy Scope, Override & Active Controlling Mode */}
+                <StrategyStatusBadge
+                  globalStrategy={globalStrategy}
+                  configuredStrategy={nodeStrategies[nodeState.id] ?? nodeState.optimizationStrategy ?? globalStrategy}
+                  simulationSecond={corridorState.simulationSecond}
+                  emergencyActive={inter.emergencyActive}
+                  emergencyDirection={inter.emergencyDirection}
+                  latestDecision={latestDecision}
+                  forecast={nodeState.forecast}
+                />
 
                 {/* Optimizer Source, Green-Wave, & Spillback Badges */}
                 <div className="flex flex-wrap gap-1.5 text-[10px] font-semibold">

@@ -4,14 +4,22 @@ import { TrafficSimulationEngine } from '../engine/trafficEngine';
 import { backendClient } from '../services/backendClient';
 import {
   AIActivityLogEntry,
+  BenchmarkConfigSpec,
+  BenchmarkSuiteResult,
+  CongestionForecast,
   ControlMode,
   CorridorState,
   Direction,
   DualComparisonState,
   GreenWaveConfig,
+  HistoricalAnalyticsSnapshot,
+  HistoricalQueryFilter,
   InteriorDemandMode,
   IntersectionData,
+  OperatorEmergencyDispatchResult,
+  OperatorEmergencyRequestInput,
   OptimizationDecision,
+  OptimizationStrategy,
   SimulationConfig,
 } from '../types/traffic';
 
@@ -29,11 +37,14 @@ export interface TrafficContextType {
   controlMode: ControlMode;
   useBackendOptimizer: boolean;
   activeOptimizerSource: 'local' | 'backend';
+  primaryForecast: CongestionForecast | null;
 
-  // Multi-Intersection Corridor State (Phase 2)
+  // Multi-Intersection Corridor State (Phase 2 & Stage 4 Strategy Authority)
   corridorState: CorridorState;
   selectedCorridorNodeId: string;
   greenWaveActiveTicks: number;
+  globalStrategy: OptimizationStrategy;
+  nodeStrategies: Record<string, OptimizationStrategy>;
 
   // Single-Intersection & Global Actions
   startSimulation: () => void;
@@ -50,14 +61,19 @@ export interface TrafficContextType {
   checkBackendConnection: () => Promise<boolean>;
   setUseBackendOptimizer: (enabled: boolean) => void;
 
-  // Multi-Intersection Corridor Actions (Phase 2)
+  // Multi-Intersection Corridor Actions (Phase 2 & Stage 4 Strategy Authority)
   setSelectedCorridorNodeId: (intersectionId: string) => void;
+  setGlobalStrategy: (strategy: OptimizationStrategy) => void;
+  setNodeStrategy: (intersectionId: string, strategy: OptimizationStrategy) => void;
   setGreenWaveEnabled: (enabled: boolean) => void;
   updateGreenWaveConfig: (patch: Partial<GreenWaveConfig>) => void;
   setInteriorDemandPolicy: (mode: InteriorDemandMode, customScale?: number) => void;
   triggerCorridorEmergency: (intersectionId: string, direction: Direction) => void;
   clearCorridorEmergency: (intersectionId: string) => void;
   forceCorridorNodeTransition: (intersectionId: string, phase: 'NORTH_SOUTH_GREEN' | 'EAST_WEST_GREEN') => void;
+  submitOperatorEmergencyRequest: (input: OperatorEmergencyRequestInput) => OperatorEmergencyDispatchResult;
+  queryHistoricalAnalytics: (filter?: HistoricalQueryFilter) => HistoricalAnalyticsSnapshot;
+  runMatchedPerformanceBenchmark: (config?: Partial<BenchmarkConfigSpec>) => BenchmarkSuiteResult;
 }
 
 const TrafficContext = createContext<TrafficContextType | null>(null);
@@ -83,11 +99,16 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [controlMode, setControlModeState] = useState<ControlMode>('adaptive');
   const [useBackendOptimizer, setUseBackendOptimizerState] = useState<boolean>(() => engine.useBackendOptimizer);
   const [activeOptimizerSource, setActiveOptimizerSource] = useState<'local' | 'backend'>(() => engine.activeOptimizerSource);
+  const [primaryForecast, setPrimaryForecast] = useState<CongestionForecast | null>(() => engine.getForecast());
 
   // Corridor React state mirrors
   const [corridorState, setCorridorState] = useState<CorridorState>(() => corridor.getCorridorState());
   const [selectedCorridorNodeId, setSelectedCorridorNodeIdState] = useState<string>('int-02');
   const [greenWaveActiveTicks, setGreenWaveActiveTicks] = useState<number>(0);
+  const [globalStrategy, setGlobalStrategyState] = useState<OptimizationStrategy>(() => corridor.getStrategy());
+  const [nodeStrategies, setNodeStrategiesState] = useState<Record<string, OptimizationStrategy>>(() =>
+    corridor.getCorridorStrategies()
+  );
 
   // Single authoritative simulation timer loop
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -108,9 +129,12 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setOptimizationHistory([...engine.optimizationHistory]);
     setComparisonData(engine.getComparisonMetrics());
     setActiveOptimizerSource(engine.activeOptimizerSource);
+    setPrimaryForecast(engine.getForecast());
 
     const nextCorridor = corridor.getCorridorState();
     setCorridorState(nextCorridor);
+    setGlobalStrategyState(corridor.getStrategy());
+    setNodeStrategiesState(corridor.getCorridorStrategies());
     if (ticked && nextCorridor.greenWaveEnabled && nextCorridor.coordinatedNodes.length > 0) {
       setGreenWaveActiveTicks((prev) => prev + 1);
     }
@@ -222,16 +246,10 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBackendStatus('checking');
     const alive = await backendClient.checkHealth();
     setBackendStatus(alive ? 'connected' : 'offline');
-    if (!alive) {
-      if (engine.activeOptimizerSource === 'backend') {
-        engine.activeOptimizerSource = 'local';
-      }
-      corridor.activeOptimizerSource = 'local';
-      corridor.getIntersectionIds().forEach((id) => {
-        const ctrl = corridor.getController(id);
-        if (ctrl) ctrl.clearExternalBackendRecommendation(ctrl.simulationEpoch);
-      });
+    if (!alive && engine.activeOptimizerSource === 'backend') {
+      engine.activeOptimizerSource = 'local';
     }
+    corridor.syncBackendConnectivity(alive);
     syncStateFromEngines(false);
     return alive;
   };
@@ -260,6 +278,19 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const setSelectedCorridorNodeId = (intersectionId: string) => {
     if (corridor.getIntersectionIds().includes(intersectionId)) {
       setSelectedCorridorNodeIdState(intersectionId);
+    }
+  };
+
+  const setGlobalStrategy = (strategy: OptimizationStrategy) => {
+    engine.setStrategy(strategy);
+    corridor.setStrategy(strategy);
+    syncStateFromEngines(false);
+  };
+
+  const setNodeStrategy = (intersectionId: string, strategy: OptimizationStrategy) => {
+    const updated = corridor.setNodeStrategy(intersectionId, strategy);
+    if (updated) {
+      syncStateFromEngines(false);
     }
   };
 
@@ -299,6 +330,28 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
     syncStateFromEngines(false);
   };
 
+  const submitOperatorEmergencyRequest = (
+    input: OperatorEmergencyRequestInput
+  ): OperatorEmergencyDispatchResult => {
+    const result = corridor.submitOperatorEmergencyRequest(input);
+    syncStateFromEngines(false);
+    return result;
+  };
+
+  const queryHistoricalAnalytics = (
+    filter?: HistoricalQueryFilter
+  ): HistoricalAnalyticsSnapshot => {
+    return corridor.queryHistoricalAnalytics(filter);
+  };
+
+  const runMatchedPerformanceBenchmark = (
+    benchConfig?: Partial<BenchmarkConfigSpec>
+  ): BenchmarkSuiteResult => {
+    const result = corridor.runMatchedPerformanceBenchmark(benchConfig);
+    syncStateFromEngines(false);
+    return result;
+  };
+
   // Initial backend check and state sync + clean timer teardown
   useEffect(() => {
     checkBackendConnection();
@@ -327,9 +380,12 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         controlMode,
         useBackendOptimizer,
         activeOptimizerSource,
+        primaryForecast,
         corridorState,
         selectedCorridorNodeId,
         greenWaveActiveTicks,
+        globalStrategy,
+        nodeStrategies,
         startSimulation,
         pauseSimulation,
         resetSimulation,
@@ -344,12 +400,17 @@ export const TrafficProvider: React.FC<{ children: React.ReactNode }> = ({ child
         checkBackendConnection,
         setUseBackendOptimizer,
         setSelectedCorridorNodeId,
+        setGlobalStrategy,
+        setNodeStrategy,
         setGreenWaveEnabled,
         updateGreenWaveConfig,
         setInteriorDemandPolicy,
         triggerCorridorEmergency,
         clearCorridorEmergency,
         forceCorridorNodeTransition,
+        submitOperatorEmergencyRequest,
+        queryHistoricalAnalytics,
+        runMatchedPerformanceBenchmark,
       }}
     >
       {children}

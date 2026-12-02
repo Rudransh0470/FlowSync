@@ -12,9 +12,21 @@ import {
 } from 'lucide-react';
 
 import { CorridorAnalyticsPanel } from '../components/corridor/CorridorAnalyticsPanel';
+import { CorridorAnomalyPanel } from '../components/corridor/CorridorAnomalyPanel';
+import { CorridorCommunicationPanel } from '../components/corridor/CorridorCommunicationPanel';
+import { CorridorHistoricalPanel } from '../components/corridor/CorridorHistoricalPanel';
 import { CorridorNetworkView } from '../components/corridor/CorridorNetworkView';
+import { CorridorPerformancePanel } from '../components/corridor/CorridorPerformancePanel';
+import { CorridorPlatoonPanel } from '../components/corridor/CorridorPlatoonPanel';
+import { CorridorPredictionPanel } from '../components/corridor/CorridorPredictionPanel';
 import { CorridorSafetyMonitor } from '../components/corridor/CorridorSafetyMonitor';
+import { DownstreamCongestionPanel } from '../components/corridor/DownstreamCongestionPanel';
+import { EmergencyTrackingPanel } from '../components/corridor/EmergencyTrackingPanel';
 import { GreenWaveControlPanel } from '../components/corridor/GreenWaveControlPanel';
+import { GreenWaveSyncPanel } from '../components/corridor/GreenWaveSyncPanel';
+import { StrategySelectorPanel } from '../components/corridor/StrategySelectorPanel';
+import { isPredictivePanelRelevant } from '../components/corridor/StrategyStatusBadge';
+import { PredictiveForecastPanel } from '../components/analytics/PredictiveForecastPanel';
 import { IntersectionCanvas } from '../components/intersection/IntersectionCanvas';
 import { useTraffic } from '../context/TrafficContext';
 
@@ -25,6 +37,8 @@ export const IntersectionMapPage: React.FC = () => {
     simulationSpeed,
     backendStatus,
     useBackendOptimizer,
+    globalStrategy,
+    nodeStrategies,
     startSimulation,
     pauseSimulation,
     stepSimulationOnce,
@@ -39,6 +53,11 @@ export const IntersectionMapPage: React.FC = () => {
     backendStatus === 'connected' &&
     useBackendOptimizer &&
     corridorState.activeOptimizerSource === 'backend';
+
+  const showPredictivePanel = isPredictivePanelRelevant(
+    globalStrategy,
+    nodeStrategies
+  );
 
   return (
     <div className="rounded-2xl bg-[#F7F7F2] text-[#292E2A] border border-[#EAECE6] p-4 sm:p-6 space-y-6">
@@ -142,6 +161,9 @@ export const IntersectionMapPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Optimization Strategy Selector (Global + Per-Intersection Overrides) */}
+      <StrategySelectorPanel />
+
       {/* Live three-intersection corridor network */}
       <CorridorNetworkView />
 
@@ -151,16 +173,47 @@ export const IntersectionMapPage: React.FC = () => {
       {/* Safety interlocks, emergency preemption and spillback monitoring */}
       <CorridorSafetyMonitor />
 
+      {/* Stage 5.1 Informational Corridor Communication Status */}
+      <CorridorCommunicationPanel />
+
+      {/* Stage 5.2 Observational Vehicle Platoon Monitoring */}
+      <CorridorPlatoonPanel />
+
+      {/* Stage 5.3 Intelligent Green-Wave Synchronization Panel */}
+      <GreenWaveSyncPanel />
+
+      {/* Stage 5.4 Downstream Congestion & Spillback-Aware Capacity Panel */}
+      <DownstreamCongestionPanel />
+
+      {/* Stage 6.1 Observational Emergency Vehicle Detection & Tracking Panel */}
+      <EmergencyTrackingPanel />
+
+      {/* Stage 7.1 Advanced Corridor Multi-Horizon Congestion Prediction */}
+      <CorridorPredictionPanel />
+
+      {/* Stage 7.2 Intelligent Traffic Anomaly Monitor */}
+      <CorridorAnomalyPanel />
+
+      {/* Stage 7.3 Historical Traffic Analysis */}
+      <CorridorHistoricalPanel />
+
+      {/* Stage 7.4 Performance Analytics & Matched Strategy Benchmarks */}
+      <CorridorPerformancePanel />
+
       {/* Adaptive versus fixed-time corridor analytics */}
       <CorridorAnalyticsPanel />
 
-      {/* Optional single-intersection reference canvas */}
+      {/* Predictive congestion forecast (Predictive Mode Only) */}
+      {showPredictivePanel && <PredictiveForecastPanel />}
+
+      {/* Optional Single-Intersection Reference Canvas Toggle */}
       <div className="p-4 rounded-2xl bg-white border border-[#EAECE6] shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-xs font-bold text-[#292E2A] uppercase tracking-wider">
               Primary Single-Intersection Detailed Canvas (Phase 1 View)
             </h3>
+
             <p className="text-[11px] text-[#858D84]">
               Synchronized alongside the corridor engine on the single simulation clock
             </p>
@@ -175,6 +228,7 @@ export const IntersectionMapPage: React.FC = () => {
             ) : (
               <Eye className="w-3.5 h-3.5" />
             )}
+
             <span>
               {showLegacyCanvas ? 'Hide Detail Canvas' : 'Show Detail Canvas'}
             </span>

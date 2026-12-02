@@ -1,12 +1,15 @@
 import {
   AIActivityLogEntry,
+  CongestionForecast,
   Direction,
   DualComparisonState,
   InternalVehicleRecord,
   IntersectionControllerState,
   IntersectionData,
   OptimizationDecision,
+  OptimizationStrategy,
   SimulationConfig,
+  TrafficTelemetrySample,
   Vehicle,
 } from '../types/traffic';
 import { IntersectionController } from './intersectionController';
@@ -75,6 +78,18 @@ export class TrafficSimulationEngine {
     this.primaryController.activeOptimizerSource = source;
   }
 
+  public getStrategy(): OptimizationStrategy {
+    return this.primaryController.getStrategy();
+  }
+
+  public getStrategyVersion(): number {
+    return this.primaryController.getStrategyVersion();
+  }
+
+  public setStrategy(strategy: OptimizationStrategy): void {
+    this.primaryController.setStrategy(strategy);
+  }
+
   public get intersection(): IntersectionData {
     return this.primaryController.intersection;
   }
@@ -85,6 +100,18 @@ export class TrafficSimulationEngine {
 
   public get optimizationHistory(): OptimizationDecision[] {
     return this.primaryController.optimizationHistory;
+  }
+
+  public get safetyRejections() {
+    return this.primaryController.getSafetyRejections();
+  }
+
+  public getForecast(): CongestionForecast | null {
+    return this.primaryController.getForecast();
+  }
+
+  public getTelemetryHistory(): TrafficTelemetrySample[] {
+    return this.primaryController.getTelemetryHistory();
   }
 
   public get comparisonHistory() {
